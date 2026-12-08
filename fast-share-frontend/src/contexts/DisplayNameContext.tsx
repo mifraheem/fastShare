@@ -25,16 +25,16 @@ const DisplayNameContext = createContext<DisplayNameContextValue | null>(null);
 
 export function DisplayNameProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
-  const [displayName, setDisplayNameState] = useState<string>(() => {
-    if (typeof window === "undefined") return "Guest";
-    ensureClientUUID();
-    return ensureDisplayName();
-  });
+  // Same value on server and first client render (avoids hydration mismatch);
+  // the effect below swaps in the stored name right after mount.
+  const [displayName, setDisplayNameState] = useState<string>("Guest");
 
   // Sync display name to backend on load (so server has it for messages/members)
   useEffect(() => {
     ensureClientUUID();
     const name = ensureDisplayName();
+    // Intentional: localStorage is only readable after hydration, so the first render is "Guest"
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setDisplayNameState(name);
     putMe(name).catch(() => {
       // Offline or server error; local name still works
