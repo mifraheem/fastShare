@@ -155,21 +155,63 @@ export default function RoomView() {
     setShowScrollButton(false);
   }, []);
 
+  /* ---------- Unread divider: "N unread messages" line, like WhatsApp ---------- */
+
+  // Newest message time the user has actually seen (tab visible + scrolled to the bottom), kept per room
+  const seenKey = `fastshare:seen:${roomCode}`;
+  const readSeen = useCallback(
+    () => (typeof window === "undefined" ? 0 : Number(localStorage.getItem(seenKey)) || 0),
+    [seenKey]
+  );
+  // Divider sits before the first message from someone else newer than `after`; frozen while the user reads.
+  // Keyed by room so switching rooms re-reads that room's value.
+  const [unread, setUnread] = useState(() => ({ key: seenKey, after: readSeen() || null }));
+  if (unread.key !== seenKey) setUnread({ key: seenKey, after: readSeen() || null });
+  const unreadAfter = unread.key === seenKey ? unread.after : null;
+  const setUnreadAfter = useCallback((after: number | null) => setUnread({ key: seenKey, after }), [seenKey]);
+  const unreadRef = useRef<HTMLDivElement>(null);
+
+  const markSeen = useCallback(() => {
+    if (document.visibilityState !== "visible" || !atBottomRef.current) return;
+    const newest = messages.findLast((m) => !m.pending)?.created_at ?? 0;
+    if (newest > readSeen()) localStorage.setItem(seenKey, String(newest));
+  }, [messages, seenKey, readSeen]);
+
+  useEffect(() => {
+    markSeen();
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      setUnreadAfter(readSeen()); // whatever arrived while away is now "unread"
+      markSeen();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [markSeen, readSeen, setUnreadAfter]);
+
+  // Coming back to the tab with unread messages: bring the divider into view
+  useEffect(() => {
+    unreadRef.current?.scrollIntoView({ block: "center" });
+  }, [unreadAfter]);
+
   const handleMessagesScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     atBottomRef.current = distance < 80;
     setShowScrollButton(distance > 240);
-  }, []);
+    markSeen();
+  }, [markSeen]);
 
   useEffect(() => {
     const count = messages.length;
     const prev = prevMsgCountRef.current;
     prevMsgCountRef.current = count;
     if (count === 0) return;
-    if (prev === 0) scrollToBottom("auto");
-    else if (count > prev && atBottomRef.current) scrollToBottom("smooth");
+    if (prev === 0) {
+      // Opening the room: land on the unread divider if there is one, else the latest message
+      if (unreadRef.current) unreadRef.current.scrollIntoView({ block: "center" });
+      else scrollToBottom("auto");
+    } else if (count > prev && atBottomRef.current) scrollToBottom("smooth");
   }, [messages.length, scrollToBottom]);
 
   // Returning to the chat tab on mobile: land on the latest message
@@ -210,6 +252,7 @@ export default function RoomView() {
     if (composerRef.current) composerRef.current.innerHTML = "";
     setComposerEmpty(true);
     realtime.notifyStoppedTyping();
+    setUnreadAfter(null); // replying means they've read it
     requestAnimationFrame(() => scrollToBottom("smooth"));
     sendMessageMutation.mutate(content, {
       onError: (err) => {
@@ -265,21 +308,30 @@ export default function RoomView() {
 
   type ChatItem =
     | { kind: "separator"; key: string; label: string }
+    | { kind: "unread"; key: string; count: number }
     | { kind: "message"; key: string; msg: (typeof messages)[number]; grouped: boolean };
 
   const chatItems = useMemo<ChatItem[]>(() => {
     const items: ChatItem[] = [];
     let prev: (typeof messages)[number] | null = null;
+    const isUnread = (m: (typeof messages)[number]) =>
+      unreadAfter != null && !m.mine && !m.pending && m.created_at > unreadAfter;
+    const unreadCount = messages.filter(isUnread).length;
+    let unreadPlaced = false;
     for (const msg of messages) {
+      if (!unreadPlaced && isUnread(msg)) {
+        unreadPlaced = true;
+        items.push({ kind: "unread", key: "unread", count: unreadCount });
+      }
       const date = new Date(msg.created_at * 1000);
       const newDay = !prev || new Date(prev.created_at * 1000).toDateString() !== date.toDateString();
       if (newDay) items.push({ kind: "separator", key: `sep-${msg.id}`, label: dayLabel(date) });
-      const grouped = !newDay && !!prev && prev.sender_client_id === msg.sender_client_id && msg.created_at - prev.created_at < 300;
+      const grouped = !newDay && items.at(-1)?.kind === "message" && !!prev && prev.sender_client_id === msg.sender_client_id && msg.created_at - prev.created_at < 300;
       items.push({ kind: "message", key: String(msg.id), msg, grouped });
       prev = msg;
     }
     return items;
-  }, [messages]);
+  }, [messages, unreadAfter]);
 
   /* ---------- Not a member / missing room ---------- */
 
@@ -473,7 +525,13 @@ export default function RoomView() {
               ) : (
                 <div className="mt-auto">
                   {chatItems.map((item) =>
-                    item.kind === "separator" ? (
+                    item.kind === "unread" ? (
+                      <div key={item.key} ref={unreadRef} className="my-4 flex justify-center" role="status">
+                        <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
+                          {item.count} unread {item.count === 1 ? "message" : "messages"}
+                        </span>
+                      </div>
+                    ) : item.kind === "separator" ? (
                       <div key={item.key} className="my-5 flex items-center gap-3 text-xs text-muted-foreground first:mt-0">
                         <span className="h-px flex-1 bg-border" />
                         {item.label}
