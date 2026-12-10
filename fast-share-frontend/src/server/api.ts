@@ -1,4 +1,4 @@
-import { randomInt } from "crypto";
+import { randomInt, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "./db";
 
@@ -86,7 +86,7 @@ export async function requireClient(req: NextRequest, allowCookie = false) {
 /** Room the client is a member of, or throws 403. Optionally throws 410 if expired. */
 export async function requireMembership(code: string, clientId: number, rejectExpired = true) {
   const [room] = await sql`
-    select r.id, r.code, r.name, r.owner_client_id, r.expires_at, r.realtime_key, rm.role
+    select r.id, r.code, r.name, r.owner_client_id, r.expires_at, r.realtime_key, r.encrypted, r.owner_uploads_only, rm.role
     from rooms r
     join room_members rm on rm.room_id = r.id
     where r.code = ${code} and rm.client_id = ${clientId}`;
@@ -101,6 +101,8 @@ export async function requireMembership(code: string, clientId: number, rejectEx
     owner_client_id: number;
     expires_at: number;
     realtime_key: string;
+    encrypted: boolean;
+    owner_uploads_only: boolean;
     role: string;
   };
 }
@@ -133,4 +135,34 @@ export function generateRoomName(): string {
   const words = [pick(ADJECTIVES), pick(NOUNS)];
   if (Math.random() < 0.3) words.unshift(pick(ADJECTIVES));
   return words.map(title).join(" ");
+}
+
+/* ---------- Roles, activity, PIN ---------- */
+
+/** Owner or co-owner ("admin" role): may extend, lock, remove members, delete any file/message. */
+export const canManage = (room: { owner_client_id: number; role: string }, clientId: number) =>
+  room.owner_client_id === clientId || room.role === "owner" || room.role === "admin";
+
+/** "Close when quiet" rooms: any activity pushes the close time to now + idle, never past the hard limit. */
+export async function bumpActivity(roomId: number) {
+  const n = now();
+  await sql`
+    update rooms set expires_at = least(hard_expires_at, ${n} + idle_secs)
+    where id = ${roomId} and idle_secs is not null and expires_at > ${n}`;
+}
+
+export const PIN_RE = /^\d{4,8}$/;
+export const MAX_PIN_FAILURES = 10;
+
+export function hashPin(pin: string): string {
+  const salt = randomBytes(16);
+  return `${salt.toString("hex")}:${scryptSync(pin, salt, 32).toString("hex")}`;
+}
+
+export function verifyPin(pin: string, stored: string): boolean {
+  const [salt, hash] = stored.split(":");
+  if (!salt || !hash) return false;
+  const got = scryptSync(pin, Buffer.from(salt, "hex"), 32);
+  const want = Buffer.from(hash, "hex");
+  return got.length === want.length && timingSafeEqual(got, want);
 }

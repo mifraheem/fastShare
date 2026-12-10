@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient, QueryClient } from "@tanstack/re
 import {
   sendMessage,
   getRoomMessages,
+  toggleReaction,
   updateMessage,
   deleteMessage,
   Message,
@@ -91,9 +92,15 @@ export function useRoomMessages(roomCode: string, { live }: { live: boolean }) {
 export function useSendMessage(roomCode: string, me: { id: number; name: string } | null) {
   const qc = useQueryClient();
 
-  return useMutation<SendMessageResponse, Error, string, { tempId: number }>({
-    mutationFn: async (content) => assertOk(await sendMessage(roomCode, content)),
-    onMutate: (content) => {
+  return useMutation<
+    SendMessageResponse,
+    Error,
+    { content: string; ttl?: number; replyTo?: number; burn?: boolean },
+    { tempId: number }
+  >({
+    mutationFn: async ({ content, ttl, replyTo, burn }) => assertOk(await sendMessage(roomCode, content, { ttl, replyTo, burn })),
+    onMutate: ({ content, ttl, replyTo, burn }) => {
+      const nowSec = Math.floor(Date.now() / 1000);
       const tempId = -++tempSeq;
       setMessages(qc, roomCode, (list) => [
         ...list,
@@ -102,7 +109,11 @@ export function useSendMessage(roomCode: string, me: { id: number; name: string 
           sender_client_id: me?.id ?? 0,
           sender_name: me?.name,
           content,
-          created_at: Math.floor(Date.now() / 1000),
+          created_at: nowSec,
+          expires_at: ttl ? nowSec + ttl : null,
+          reply_to: replyTo ?? null,
+          burn: !!burn,
+          reactions: [],
           mine: true,
           pending: true,
         },
@@ -112,7 +123,9 @@ export function useSendMessage(roomCode: string, me: { id: number; name: string 
     onSuccess: (res, _content, ctx) => {
       setMessages(qc, roomCode, (list) => {
         const confirmed = list.map((m) =>
-          m.id === ctx?.tempId ? { ...m, id: res.id, created_at: res.created_at, pending: false } : m
+          m.id === ctx?.tempId
+            ? { ...m, id: res.id, created_at: res.created_at, expires_at: res.expires_at, pending: false }
+            : m
         );
         return merge([], confirmed); // dedupe if the realtime catch-up already added it
       });
@@ -126,7 +139,7 @@ export function useSendMessage(roomCode: string, me: { id: number; name: string 
 export function useUpdateMessage(roomCode: string) {
   const qc = useQueryClient();
   return useMutation<UpdateMessageResponse, Error, { id: number; content: string }>({
-    mutationFn: async ({ id, content }) => assertOk(await updateMessage(id, content)),
+    mutationFn: async ({ id, content }) => assertOk(await updateMessage(roomCode, id, content)),
     onSuccess: (_res, { id, content }) =>
       setMessages(qc, roomCode, (list) => list.map((m) => (m.id === id ? { ...m, content } : m))),
   });
@@ -137,5 +150,27 @@ export function useDeleteMessage(roomCode: string) {
   return useMutation<DeleteMessageResponse, Error, number>({
     mutationFn: async (id) => assertOk(await deleteMessage(id)),
     onSuccess: (_res, id) => setMessages(qc, roomCode, (list) => list.filter((m) => m.id !== id)),
+  });
+}
+
+/** Toggle a reaction; optimistic so the chip updates instantly, the realtime resync settles counts. */
+export function useToggleReaction(roomCode: string) {
+  const qc = useQueryClient();
+  return useMutation<{ emoji: string; on: boolean }, Error, { id: number; emoji: string }>({
+    mutationFn: async ({ id, emoji }) => assertOk(await toggleReaction(id, emoji)),
+    onMutate: ({ id, emoji }) =>
+      setMessages(qc, roomCode, (list) =>
+        list.map((m) => {
+          if (m.id !== id) return m;
+          const rs = [...(m.reactions ?? [])];
+          const i = rs.findIndex((r) => r.emoji === emoji);
+          if (i < 0) rs.push({ emoji, count: 1, mine: true });
+          else if (rs[i].mine && rs[i].count > 1) rs[i] = { ...rs[i], count: rs[i].count - 1, mine: false };
+          else if (rs[i].mine) rs.splice(i, 1);
+          else rs[i] = { ...rs[i], count: rs[i].count + 1, mine: true };
+          return { ...m, reactions: rs };
+        })
+      ),
+    onError: () => qc.invalidateQueries({ queryKey: messagesKey(roomCode) }),
   });
 }

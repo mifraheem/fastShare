@@ -11,12 +11,14 @@ import {
   uploadFile,
   deleteFile,
   fileDownloadUrl,
+  fetchDecryptedFile,
   FileItem,
   GetRoomFilesResponse,
   UploadFileResponse,
   DeleteFileResponse,
 } from "@/api/files.api";
 import { ApiResponse } from "@/api/rooms.api";
+import { roomKey } from "@/lib/e2ee";
 
 /* =========================
    Helpers
@@ -61,9 +63,9 @@ export function useRoomFiles(roomCode: string, { live }: { live: boolean }) {
 export function useUploadFile(roomCode: string) {
   const queryClient = useQueryClient();
 
-  return useMutation<UploadFileResponse, Error, File>({
-    mutationFn: async (file: File) => {
-      const res = await uploadFile(roomCode, file);
+  return useMutation<UploadFileResponse, Error, { file: File; once?: boolean; onProgress?: (fraction: number) => void }>({
+    mutationFn: async ({ file, once, onProgress }) => {
+      const res = await uploadFile(roomCode, file, once, onProgress);
       return assertOk(res);
     },
     onSuccess: () => {
@@ -98,8 +100,13 @@ export function useDeleteFile(roomCode: string) {
  * with "Content-Disposition: attachment", so the browser saves it and stays on the page.
  * No CORS needed and the file never sits in JS memory.
  */
-export function useDownloadFile() {
-  return async (fileId: number, _filename?: string, _fileUrl?: string) => {
-    window.location.assign(fileDownloadUrl(fileId));
+export function useDownloadFile(roomCode: string) {
+  return async (fileId: number, filename: string) => {
+    if (!(await roomKey(roomCode))) return void window.location.assign(fileDownloadUrl(fileId));
+    // Encrypted room: decrypt in the browser, then save
+    const blob = await fetchDecryptedFile(roomCode, fileId);
+    const url = URL.createObjectURL(blob);
+    Object.assign(document.createElement("a"), { href: url, download: filename }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 }

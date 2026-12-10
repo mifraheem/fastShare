@@ -113,3 +113,87 @@
   .message-body :where(code) { @apply font-mono text-[13px]; }
   .message-body :where(blockquote) { @apply border-l-2 border-current pl-3 opacity-80; }
 }
+
+@layer components {
+  /* Copy button added to code blocks in messages (see ChatMessage) */
+  .message-body pre { @apply relative; }
+  .message-body .code-copy {
+    @apply absolute right-1.5 top-1.5 rounded-md border bg-background px-1.5 py-0.5 font-sans text-[11px] text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100;
+  }
+  .message-body pre:hover .code-copy { @apply opacity-100; }
+  @media (hover: none) { .message-body .code-copy { @apply opacity-100; } }
+}
+
+/* ---------- Home page vector animations (HowItWorks.tsx). Reduced motion stops them via the base rule. ---------- */
+@layer components {
+  .hiw-char { opacity: 0; animation: hiw-char 4.8s ease-out infinite both; }
+  @keyframes hiw-char {
+    0% { opacity: 0; transform: translateY(4px); }
+    8%, 80% { opacity: 1; transform: none; }
+    92%, 100% { opacity: 0; }
+  }
+  .hiw-char, .hiw-fly, .hiw-arrive, .hiw-vanish, .hiw-done, .hiw-button, .empty-door { transform-box: fill-box; transform-origin: center; }
+  .hiw-button { animation: hiw-button 4.8s ease-in-out infinite; }
+  @keyframes hiw-button {
+    0%, 34% { opacity: 0.35; }
+    40%, 80% { opacity: 1; }
+    92%, 100% { opacity: 0.35; }
+  }
+
+  .hiw-fly { animation: hiw-fly 3.6s cubic-bezier(0.55, 0, 0.3, 1) infinite; }
+  .hiw-fly-late { animation-delay: 0.6s; }
+  @keyframes hiw-fly {
+    0%, 10% { transform: translate(0, 0); opacity: 1; }
+    45% { transform: translate(118px, -6px) scale(0.85); opacity: 1; }
+    52%, 100% { transform: translate(118px, -6px) scale(0.85); opacity: 0; }
+  }
+  .hiw-arrive { opacity: 0; animation: hiw-arrive 3.6s ease-out infinite; }
+  .hiw-arrive-late { animation-delay: 0.6s; }
+  @keyframes hiw-arrive {
+    0%, 44% { opacity: 0; transform: scale(0.8); }
+    54%, 88% { opacity: 1; transform: none; }
+    100% { opacity: 0; }
+  }
+  .hiw-path { animation: hiw-path 1.2s linear infinite; }
+  @keyframes hiw-path { to { stroke-dashoffset: -14; } }
+
+  .hiw-drain { animation: hiw-drain 5s linear infinite; }
+  @keyframes hiw-drain {
+    0% { stroke-dashoffset: 0; }
+    70%, 100% { stroke-dashoffset: 213.6; }
+  }
+  .hiw-vanish { animation: hiw-vanish 5s ease-in infinite; }
+  @keyframes hiw-vanish {
+    0%, 62% { opacity: 1; transform: none; filter: blur(0); }
+    72%, 96% { opacity: 0; transform: scale(0.9); filter: blur(2px); }
+    100% { opacity: 1; }
+  }
+  .hiw-done { stroke-dasharray: 30; stroke-dashoffset: 30; animation: hiw-done 5s ease-out infinite; }
+  @keyframes hiw-done {
+    0%, 74% { stroke-dashoffset: 30; opacity: 1; }
+    84%, 94% { stroke-dashoffset: 0; opacity: 1; }
+    100% { stroke-dashoffset: 0; opacity: 0; }
+  }
+
+  .logo-drain { animation: logo-drain 8s ease-in-out infinite; }
+  @keyframes logo-drain {
+    0%, 10% { stroke-dashoffset: 0; }
+    80% { stroke-dashoffset: 56.55; }
+    100% { stroke-dashoffset: 0; }
+  }
+
+  .empty-door { transform-origin: left center; animation: empty-door 4s ease-in-out infinite; }
+  @keyframes empty-door {
+    0%, 20%, 100% { transform: scaleX(1); }
+    50%, 70% { transform: scaleX(0.35); }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hiw-char, .hiw-button, .hiw-fly, .hiw-arrive, .hiw-path, .hiw-drain, .hiw-vanish, .hiw-done, .logo-drain, .empty-door {
+    animation: none !important;
+  }
+  .hiw-char, .hiw-arrive { opacity: 1; }
+  .hiw-fly { opacity: 0; }
+  .hiw-drain { stroke-dashoffset: 70; }
+}

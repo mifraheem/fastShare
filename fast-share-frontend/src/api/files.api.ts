@@ -1,6 +1,7 @@
 // src/api/files.api.ts
 import { api } from "./http";
 import { ApiError, ApiResponse } from "./rooms.api";
+import { roomKey, encryptBytes, decryptBytes, encryptText, decryptText, shortenName } from "@/lib/e2ee";
 
 /* =========================
    Models
@@ -12,6 +13,10 @@ export interface FileItem {
   size: number;
   downloaded: number;
   created_at: number; // unix seconds
+  /** One-time file: the first download by someone else deletes it */
+  once?: boolean;
+  /** I uploaded it */
+  mine?: boolean;
   url?: string; // /api/files/:id/download (opens inline)
 }
 
@@ -49,10 +54,16 @@ export interface DeleteFileResponse {
 /**
  * GET /rooms/:code/files
  */
-export function getRoomFiles(roomCode: string) {
-  return api<ApiResponse<GetRoomFilesResponse>>(
-    `/rooms/${roomCode}/files`
-  );
+export async function getRoomFiles(roomCode: string) {
+  const res = await api<ApiResponse<GetRoomFilesResponse>>(`/rooms/${roomCode}/files`);
+  const key = res.ok ? await roomKey(roomCode) : null;
+  if (res.ok && key) {
+    for (const f of res.data.files) {
+      f.filename = await decryptText(key, f.filename);
+      if (f.filename.startsWith("🔒")) f.filename = "Encrypted file";
+    }
+  }
+  return res;
 }
 
 /**
@@ -63,31 +74,63 @@ export function getRoomFiles(roomCode: string) {
  */
 export async function uploadFile(
   roomCode: string,
-  file: File
+  file: File,
+  once = false,
+  onProgress?: (fraction: number) => void
 ): Promise<ApiResponse<UploadFileResponse>> {
+  // Encrypted rooms: the bytes and the name are encrypted here; storage only sees ciphertext
+  const key = await roomKey(roomCode);
+  const body: Blob = key ? new Blob([(await encryptBytes(key, new Uint8Array(await file.arrayBuffer()))) as BlobPart]) : file;
+  const filename = key ? await encryptText(key, shortenName(file.name)) : file.name;
+
   const signed = await api<ApiResponse<UploadUrlResponse>>(
     `/rooms/${roomCode}/files/upload-url`,
-    { method: "POST", body: { size: file.size } }
+    { method: "POST", body: { size: body.size } }
   );
   if (!signed.ok) return signed as ApiError;
 
-  const upload = await fetch(signed.data.upload_url, {
-    method: "PUT",
-    body: file,
-    headers: {
-      "Content-Type": file.type || "application/octet-stream",
-      "x-upsert": "false",
-    },
+  // XHR rather than fetch: fetch can't report upload progress
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", signed.data.upload_url);
+    xhr.setRequestHeader("Content-Type", key ? "application/octet-stream" : file.type || "application/octet-stream");
+    xhr.setRequestHeader("x-upsert", "false");
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) return resolve();
+      let message = "Upload to storage failed";
+      try {
+        message = JSON.parse(xhr.responseText)?.message || message;
+      } catch {
+        // not JSON
+      }
+      reject(new Error(message));
+    };
+    xhr.onerror = () => reject(new Error("Network error while uploading. Check your connection."));
+    xhr.send(body);
   });
-  if (!upload.ok) {
-    const err = await upload.json().catch(() => null);
-    throw new Error(err?.message || "Upload to storage failed");
-  }
 
   return api<ApiResponse<UploadFileResponse>>(`/rooms/${roomCode}/files`, {
     method: "POST",
-    body: { key: signed.data.key, filename: file.name },
+    body: { key: signed.data.key, filename, once },
   });
+}
+
+/**
+ * Encrypted rooms: fetch the ciphertext through the same membership/one-time checks
+ * (download route with json=1), decrypt it here, and hand back a Blob.
+ */
+export async function fetchDecryptedFile(roomCode: string, fileId: number, mimeHint?: string): Promise<Blob> {
+  const key = await roomKey(roomCode);
+  if (!key) throw new Error("This browser doesn't have the room's key. Open the room with its full invite link.");
+  const res = await api<ApiResponse<{ url: string }>>(`/files/${fileId}/download?json=1`);
+  if (res.ok === false) throw new Error(res.error.message);
+  const r = await fetch(res.data.url);
+  if (!r.ok) throw new Error("Couldn't fetch the file");
+  const plain = await decryptBytes(key, new Uint8Array(await r.arrayBuffer())).catch(() => {
+    throw new Error("Couldn't decrypt the file");
+  });
+  return new Blob([plain as BlobPart], mimeHint ? { type: mimeHint } : undefined);
 }
 
 /** Same-origin link that checks membership (via cookie) and redirects to a short-lived storage URL */

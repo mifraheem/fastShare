@@ -7,6 +7,7 @@ import {
   getRoomDetail,
   deleteRoom,
   extendRoom,
+  lockRoom,
   ApiResponse,
   CreateRoomResponse,
   JoinRoomResponse,
@@ -14,6 +15,10 @@ import {
   RoomDetailResponse,
   DeleteRoomResponse,
   ExtendRoomResponse,
+  CreateRoomOptions,
+  updateRoomSettings,
+  setMemberRole,
+  removeMember,
 } from "@/api/rooms.api";
 
 /* =========================
@@ -72,9 +77,9 @@ export function useRoomDetail(roomCode: string | undefined) {
 export function useCreateRoom() {
   const queryClient = useQueryClient();
 
-  return useMutation<CreateRoomResponse, Error, string | undefined>({
-    mutationFn: async (name) => {
-      const res = await createRoom(name);
+  return useMutation<CreateRoomResponse, Error, CreateRoomOptions | string | undefined>({
+    mutationFn: async (opts) => {
+      const res = await createRoom(opts ?? {});
       return assertOk(res);
     },
     onSuccess: () => {
@@ -91,9 +96,10 @@ export function useCreateRoom() {
 export function useJoinRoom() {
   const queryClient = useQueryClient();
 
-  return useMutation<JoinRoomResponse, Error, string>({
-    mutationFn: async (code: string) => {
-      const res = await joinRoom(code);
+  return useMutation<JoinRoomResponse, Error, string | { code: string; pin?: string }>({
+    mutationFn: async (arg) => {
+      const { code, pin } = typeof arg === "string" ? { code: arg, pin: undefined } : arg;
+      const res = await joinRoom(code, pin);
       return assertOk(res);
     },
     onSuccess: () => {
@@ -147,4 +153,39 @@ export function useExtendRoom() {
       });
     },
   });
+}
+
+/**
+ * Owner lock/unlock: a locked room accepts no new members
+ */
+export function useLockRoom(code: string) {
+  const queryClient = useQueryClient();
+  return useMutation<{ code: string; locked: boolean }, Error, boolean>({
+    mutationFn: async (locked) => assertOk(await lockRoom(code, locked)),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["rooms", code] }),
+  });
+}
+
+/** Owner: PIN on/off, owner-only uploads */
+export function useRoomSettings(code: string) {
+  const queryClient = useQueryClient();
+  return useMutation<{ status: string }, Error, { pin?: string | null; owner_uploads_only?: boolean }>({
+    mutationFn: async (settings) => assertOk(await updateRoomSettings(code, settings)),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["rooms", code] }),
+  });
+}
+
+/** Owner: co-owner on/off. Owner / co-owner: remove someone (they can't rejoin). */
+export function useMemberActions(code: string) {
+  const queryClient = useQueryClient();
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["rooms", code] });
+  const setRole = useMutation<unknown, Error, { id: number; role: "admin" | "member" }>({
+    mutationFn: async ({ id, role }) => assertOk(await setMemberRole(code, id, role)),
+    onSuccess: refresh,
+  });
+  const remove = useMutation<unknown, Error, number>({
+    mutationFn: async (id) => assertOk(await removeMember(code, id)),
+    onSuccess: refresh,
+  });
+  return { setRole, remove };
 }

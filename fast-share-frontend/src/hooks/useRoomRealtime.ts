@@ -5,12 +5,16 @@ import type { RealtimeChannel } from "@supabase/supabase-js";
 import { getBrowserSupabase } from "@/lib/supabase-browser";
 
 type MessagesSignal = { op: "insert" | "update" | "delete"; id: number; by?: number };
-type RoomSignal = { op: "join" | "extend" | "delete" };
+type RoomSignal = { op: "join" | "extend" | "delete" | "lock" | "members" | "settings"; removed?: number };
+/** Peer-to-peer signalling (direct send), addressed to one member */
+export type PeerSignal = { to: number; from: number; [k: string]: unknown };
 
 interface Handlers {
   onMessages: (signal: MessagesSignal) => void;
   onFiles: () => void;
   onRoom: (signal: RoomSignal) => void;
+  onNotes?: (version: number) => void;
+  onPeer?: (signal: PeerSignal) => void;
   /** Subscribed (first time or after a drop): catch up on anything missed. */
   onConnected: () => void;
 }
@@ -65,6 +69,11 @@ export function useRoomRealtime(
       })
       .on("broadcast", { event: "files" }, () => handlersRef.current.onFiles())
       .on("broadcast", { event: "room" }, ({ payload }) => handlersRef.current.onRoom(payload as RoomSignal))
+      .on("broadcast", { event: "notes" }, ({ payload }) => handlersRef.current.onNotes?.(Number((payload as { version: number }).version)))
+      .on("broadcast", { event: "peer" }, ({ payload }) => {
+        const p = payload as PeerSignal;
+        if (p.to === meId) handlersRef.current.onPeer?.(p);
+      })
       .on("broadcast", { event: "typing" }, ({ payload }) => {
         const { id, name, stop } = payload as { id: number; name: string; stop?: boolean };
         if (id === meId) return;
@@ -128,6 +137,16 @@ export function useRoomRealtime(
     channelRef.current.send({ type: "broadcast", event: "typing", payload: { id: me.id, name: me.name, stop: true } });
   }, [me]);
 
+  /** Send a signal to one member (direct send). Rides the room's private channel. */
+  const sendPeer = useCallback(
+    (to: number, data: Record<string, unknown>) => {
+      if (!channelRef.current || !me) return false;
+      channelRef.current.send({ type: "broadcast", event: "peer", payload: { ...data, to, from: me.id } });
+      return true;
+    },
+    [me]
+  );
+
   const typingNames = Object.values(typing).map((t) => t.name);
-  return { connected, onlineIds, typingNames, notifyTyping, notifyStoppedTyping };
+  return { connected, onlineIds, typingNames, notifyTyping, notifyStoppedTyping, sendPeer };
 }

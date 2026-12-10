@@ -34,6 +34,15 @@ export function timeLeftLabel(expiresAt: number, now = Math.floor(Date.now() / 1
   return `${Math.floor(left / 3600)} h ${Math.floor((left % 3600) / 60)} min left`;
 }
 
+/**
+ * What someone typed or pasted into the code field -> up to 6 code characters.
+ * A pasted invite link ("https://…/room/Quiet-Harbor/T9QBMB") yields its code.
+ */
+export function extractRoomCode(input: string): string {
+  const fromLink = input.match(/\/room\/[^/\s]+\/([A-Za-z0-9]{6})(?![A-Za-z0-9])/);
+  return (fromLink ? fromLink[1] : input).toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+}
+
 export function roomPath(room: { name: string; code: string }): string {
   return `/room/${encodeURIComponent(room.name.trim().replace(/\s+/g, "-"))}/${room.code}`;
 }

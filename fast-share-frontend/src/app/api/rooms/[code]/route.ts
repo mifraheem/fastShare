@@ -9,7 +9,8 @@ type Params = { code: string };
 export const GET = handle<Params>(async (req, { code }) => {
   const client = await requireClient(req);
   const [room] = await sql`
-    select id, code, name, owner_client_id, expires_at, created_at, updated_at, realtime_key
+    select id, code, name, owner_client_id, expires_at, created_at, updated_at, realtime_key, locked,
+           encrypted, idle_secs, hard_expires_at, owner_uploads_only, pin_hash is not null as has_pin
     from rooms where code = ${code.trim()}`;
   if (!room) throw new HttpError(404, "NOT_FOUND", "room not found");
 
@@ -30,6 +31,7 @@ export const GET = handle<Params>(async (req, { code }) => {
   if (!members.some((m) => m.me)) throw new HttpError(403, "FORBIDDEN", "not a room member");
 
   const n = now();
+  const myRole = members.find((m) => m.me)!.role;
   return ok(200, {
     code: room.code,
     name: room.name,
@@ -37,6 +39,14 @@ export const GET = handle<Params>(async (req, { code }) => {
     expires_at: room.expires_at,
     expires_in: Math.max(0, room.expires_at - n),
     expired: room.expires_at <= n,
+    locked: room.locked,
+    role: myRole,
+    can_manage: room.owner_client_id === client.id || myRole === "owner" || myRole === "admin",
+    encrypted: room.encrypted,
+    has_pin: room.has_pin,
+    idle_secs: room.idle_secs,
+    hard_expires_at: room.hard_expires_at ?? room.expires_at,
+    owner_uploads_only: room.owner_uploads_only,
     created_at: room.created_at,
     updated_at: room.updated_at,
     members,

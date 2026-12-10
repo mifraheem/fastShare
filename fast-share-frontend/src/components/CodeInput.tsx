@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import { extractRoomCode } from "@/lib/format";
 
 const LENGTH = 6;
 
@@ -10,23 +11,38 @@ interface CodeInputProps {
   onChange: (value: string) => void;
   invalid?: boolean;
   id?: string;
+  autoFocus?: boolean;
+  /** Raw pasted text (e.g. a full invite link, which may carry an encryption key) */
+  onPasteText?: (text: string) => void;
 }
 
 /**
  * Six character slots backed by a single real <input>, so typing, paste,
  * autofill and screen readers all behave like a normal text field.
  */
-export function CodeInput({ value, onChange, invalid, id }: CodeInputProps) {
+export function CodeInput({ value, onChange, invalid, id, autoFocus, onPasteText }: CodeInputProps) {
   const [focused, setFocused] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Desktop only: on phones, focusing would throw the keyboard over the page
+  useEffect(() => {
+    if (autoFocus && matchMedia("(hover: hover)").matches) inputRef.current?.focus();
+  }, [autoFocus]);
 
   return (
     <div className="relative">
       <input
+        ref={inputRef}
         id={id}
         value={value}
-        onChange={(e) =>
-          onChange(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, LENGTH))
-        }
+        onChange={(e) => onChange(extractRoomCode(e.target.value))}
+        // A whole invite link is longer than 6 chars: take it from the clipboard before maxLength cuts it
+        onPaste={(e) => {
+          e.preventDefault();
+          const text = e.clipboardData.getData("text");
+          onPasteText?.(text);
+          onChange(extractRoomCode(text));
+        }}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         maxLength={LENGTH}

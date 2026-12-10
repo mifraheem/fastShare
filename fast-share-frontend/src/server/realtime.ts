@@ -6,7 +6,8 @@
 export type RoomEvent =
   | { event: "messages"; payload: { op: "insert" | "update" | "delete"; id: number; by?: number } }
   | { event: "files"; payload: Record<string, never> }
-  | { event: "room"; payload: { op: "join" | "extend" | "delete" } };
+  | { event: "room"; payload: { op: "join" | "extend" | "delete" | "lock" | "members" | "settings"; removed?: number } }
+  | { event: "notes"; payload: { version: number } };
 
 export async function notifyRoom(realtimeKey: string, e: RoomEvent): Promise<void> {
   const url = process.env.SUPABASE_URL;

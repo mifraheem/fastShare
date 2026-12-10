@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { format, isToday, isYesterday } from "date-fns";
-import { ArrowLeft, Copy, Check, ArrowUp, ChevronDown, ArrowDown, Trash2, Plus } from "lucide-react";
+import { ArrowLeft, Copy, Check, ArrowUp, ChevronDown, ArrowDown, Trash2, Plus, Lock, LockOpen, QrCode, FolderDown, Sparkles, Loader2, Paperclip, UserPlus, Link2, WifiOff, Upload, Reply, X, Flame, Bell, BellOff, ShieldCheck, KeyRound, Hourglass } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -28,27 +28,74 @@ import {
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { DisplayNameBadge } from "@/components/DisplayNameBadge";
 import { ChatMessage } from "@/components/ChatMessage";
-import { FilesPanel } from "@/components/FilesPanel";
-import { Avatar } from "@/components/Avatar";
+import { FilesPanel, type UploadJob } from "@/components/FilesPanel";
+import { PeoplePanel } from "@/components/PeoplePanel";
+import { NotesPanel } from "@/components/NotesPanel";
+import { Input } from "@/components/ui/input";
+import { QrInviteDialog } from "@/components/QrInviteDialog";
+import { FilePreviewDialog, mimeFor } from "@/components/FilePreviewDialog";
 
 import { useDisplayName } from "@/contexts/DisplayNameContext";
-import { useRoomDetail, useDeleteRoom, useExtendRoom, useJoinRoom } from "@/hooks/useRooms";
-import { useRoomMessages, useSendMessage, useUpdateMessage, useDeleteMessage } from "@/hooks/useMessages";
+import { useRoomDetail, useDeleteRoom, useExtendRoom, useJoinRoom, useLockRoom, useCreateRoom, useRoomSettings, useMemberActions } from "@/hooks/useRooms";
+import { useRoomMessages, useSendMessage, useUpdateMessage, useDeleteMessage, useToggleReaction } from "@/hooks/useMessages";
 import { useRoomFiles, useUploadFile, useDeleteFile, useDownloadFile } from "@/hooks/useFiles";
 import { useRoomRealtime } from "@/hooks/useRoomRealtime";
 import { useQueryClient } from "@tanstack/react-query";
 import { TextShimmer } from "@/components/wensity/text-shimmer";
 import { sanitizeMessageHtml } from "@/lib/sanitize";
-import { formatCountdown } from "@/lib/format";
+import { formatCountdown, roomPath, generateRoomName } from "@/lib/format";
+import { detectSecret } from "@/lib/secrets";
+import { setTabBadge, clearTabBadge } from "@/lib/tabBadge";
+import { saveRoomZip } from "@/lib/saveRoom";
+import { copyText, shareOrCopy } from "@/lib/clipboard";
+import { summarizeRoom, postSeen, joinErrorKind, type RoomDetailMember } from "@/api/rooms.api";
+import { fetchDecryptedFile } from "@/api/files.api";
+import { keyFromLink, saveRoomKey, roomKeyText, e2eeSupported, E2EE_OVERHEAD, roomKey, encryptText, decryptText } from "@/lib/e2ee";
+import { DirectSend, directSendSupported } from "@/lib/directSend";
+import { formatBytes } from "@/lib/format";
+import { htmlToPlainText, isHtml } from "@/lib/sanitize";
+import { FileItem } from "@/api/files.api";
 import { cn } from "@/lib/utils";
 
-type Panel = "chat" | "files" | "people";
+type Panel = "chat" | "files" | "notes" | "people";
 
 const EXTEND_OPTIONS = [
   { label: "Add 15 minutes", minutes: 15 },
   { label: "Add 30 minutes", minutes: 30 },
   { label: "Add 1 hour", minutes: 60 },
 ] as const;
+
+/** Clipboard screenshots arrive as "image.png": give them a findable name. */
+const namePasted = (f: File) =>
+  /^image\.\w+$/.test(f.name)
+    ? new File([f], `Screenshot ${format(new Date(), "yyyy-MM-dd HH.mm.ss")}.${f.name.split(".").pop()}`, { type: f.type })
+    : f;
+
+const MAX_UPLOAD = 50 * 1024 * 1024;
+
+// Browser online/offline, as a store (no effect + setState)
+const subscribeOnline = (cb: () => void) => {
+  window.addEventListener("online", cb);
+  window.addEventListener("offline", cb);
+  return () => {
+    window.removeEventListener("online", cb);
+    window.removeEventListener("offline", cb);
+  };
+};
+
+const isTypingTarget = (el: Element | null) =>
+  !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el as HTMLElement).isContentEditable);
+
+/** Caret to the end of a contentEditable */
+const caretToEnd = (el: HTMLElement) => {
+  el.focus();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+};
 
 const dayLabel = (date: Date) =>
   isToday(date) ? "Today" : isYesterday(date) ? "Yesterday" : format(date, "EEEE, MMMM d");
@@ -65,26 +112,69 @@ export default function RoomView() {
   const [timeLeft, setTimeLeft] = useState<number | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [showScrollButton, setShowScrollButton] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [qrOpen, setQrOpen] = useState(false);
+  const [previewFile, setPreviewFile] = useState<FileItem | null>(null);
+  const [secretPrompt, setSecretPrompt] = useState<{ content: string; label: string } | null>(null);
+  const [summary, setSummary] = useState<{ loading: boolean; text?: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [droppingFile, setDroppingFile] = useState(false);
+  const [uploads, setUploads] = useState<UploadJob[]>([]);
+  const [replyTo, setReplyTo] = useState<{ id: number; sender: string; text: string } | null>(null);
+  const [burnNext, setBurnNext] = useState(false);
+  const [sidePanel, setSidePanel] = useState<"files" | "notes">("files");
+  const [notesVersion, setNotesVersion] = useState(0);
+  const [pinDialog, setPinDialog] = useState<null | "set">(null);
+  const [pinValue, setPinValue] = useState("");
+  const [joinPin, setJoinPin] = useState("");
+  const [joinNeedsPin, setJoinNeedsPin] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [keyVersion, setKeyVersion] = useState(0);
+  const [notify, setNotify] = useState(false);
+  const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine, () => true);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
+  const attachRef = useRef<HTMLInputElement>(null);
+  const uploadQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const uploadIdRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const prevMsgCountRef = useRef(0);
 
   const { displayName } = useDisplayName();
+  const queryClient = useQueryClient();
   const { data: room, error: roomError, isLoading: roomLoading, refetch: refetchRoom } = useRoomDetail(roomCode || undefined);
   const deleteRoomMutation = useDeleteRoom();
   const extendRoomMutation = useExtendRoom();
   const joinRoomMutation = useJoinRoom();
+  const lockRoomMutation = useLockRoom(roomCode);
+  const createRoomMutation = useCreateRoom();
+  const settingsMutation = useRoomSettings(roomCode);
+  const memberActions = useMemberActions(roomCode);
+  const toggleReaction = useToggleReaction(roomCode);
+  const directRef = useRef<DirectSend | null>(null);
 
-  const closed = !!room && (room.expired || timeLeft === 0);
+  // Encrypted rooms: take the key from the link (#k=…), keep it in this browser, and drop it from the address bar
+  useEffect(() => {
+    const k = keyFromLink(window.location.href);
+    if (!k || !roomCode) return;
+    saveRoomKey(roomCode, k);
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    queryClient.invalidateQueries({ queryKey: ["rooms", roomCode] });
+    requestAnimationFrame(() => setKeyVersion((v) => v + 1));
+  }, [roomCode, queryClient]);
+  // keyVersion re-reads after a key arrives
+  const roomKeyRaw = keyVersion >= 0 && typeof window !== "undefined" ? roomKeyText(roomCode) : null;
+  const needsKey = !!room?.encrypted && (!roomKeyRaw || !e2eeSupported());
+
+  // Quiet-close rooms move their close time on every activity, so for them only the server's word counts
+  const closed = !!room && (room.expired || (timeLeft === 0 && room.idle_secs == null));
   // Only load messages/files once we know we're a member of an open room
-  const activeCode = room && !closed ? roomCode : "";
+  const activeCode = room && !closed && !needsKey ? roomCode : "";
   const myMemberId = room?.members.find((m) => m.me)?.id;
   const me = useMemo(() => (myMemberId != null ? { id: myMemberId, name: displayName } : null), [myMemberId, displayName]);
 
-  const queryClient = useQueryClient();
   const refreshFiles = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ["rooms", roomCode, "files"] }),
     [queryClient, roomCode]
@@ -93,14 +183,28 @@ export default function RoomView() {
   // Realtime: instant signals, presence and typing; polling only as a fallback while disconnected.
   // (Handlers run after render, so they can use fetchNewer/resync declared just below.)
   const realtime = useRoomRealtime(closed ? undefined : room?.realtime_key, me, {
-    onMessages: (s) => (s.op === "insert" ? fetchNewer() : resync()),
-    onFiles: refreshFiles,
+    onMessages: (s) => {
+      if (s.op === "insert") {
+        fetchNewer();
+        if (room?.idle_secs != null) refetchRoom(); // activity pushed the close time
+        if (s.by !== myMemberId) notifyBackground(`New message in ${room?.name ?? "your room"}`, "Open FastShare to read it.");
+      } else resync();
+    },
+    onFiles: () => {
+      refreshFiles();
+      if (room?.idle_secs != null) refetchRoom();
+    },
     onRoom: (s) => {
       if (s.op === "delete") {
         toast("The owner deleted this room");
         router.push("/");
+      } else if (s.op === "members" && s.removed != null && s.removed === myMemberId) {
+        toast.error("You were removed from this room");
+        router.push("/");
       } else refetchRoom();
     },
+    onNotes: (v) => setNotesVersion((cur) => Math.max(cur, v)),
+    onPeer: (sig) => void directRef.current?.handle(sig),
     onConnected: () => {
       fetchNewer();
       refreshFiles();
@@ -130,14 +234,24 @@ export default function RoomView() {
   const { data: filesData, isLoading: filesLoading } = useRoomFiles(activeCode, { live });
   const uploadFileMutation = useUploadFile(roomCode);
   const deleteFileMutation = useDeleteFile(roomCode);
-  const downloadFile = useDownloadFile();
+  const rawDownload = useDownloadFile(roomCode);
+  const downloadFile = (id: number, name: string) =>
+    rawDownload(id, name).catch((err) => toast.error((err as Error).message || "Download failed"));
+  const loadEncryptedBlob = useCallback(
+    (f: FileItem) => fetchDecryptedFile(roomCode, f.id, mimeFor(f.filename)),
+    [roomCode]
+  );
   const files = filesData?.files ?? [];
 
   /* ---------- Countdown ---------- */
 
   useEffect(() => {
     if (room?.expires_at == null) return;
-    const update = () => setTimeLeft(Math.max(0, room.expires_at - Math.floor(Date.now() / 1000)));
+    const update = () => {
+      const n = Math.floor(Date.now() / 1000);
+      setNowSec(n);
+      setTimeLeft(Math.max(0, room.expires_at - n));
+    };
     update();
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
@@ -145,7 +259,18 @@ export default function RoomView() {
 
   const lifetime = room ? Math.max(1, room.expires_at - room.created_at) : 1;
   const remainingRatio = timeLeft == null ? 1 : Math.min(1, timeLeft / lifetime);
-  const lowTime = timeLeft != null && timeLeft > 0 && timeLeft <= 300;
+  // Quiet rooms: "running out" means the hard limit; the quiet timer resets with every message
+  const quietRoom = room?.idle_secs != null;
+  const hardLeft = room ? Math.max(0, (room.hard_expires_at ?? room.expires_at) - nowSec) : null;
+  const lowTime = quietRoom
+    ? hardLeft != null && hardLeft > 0 && hardLeft <= 300
+    : timeLeft != null && timeLeft > 0 && timeLeft <= 300;
+
+  // A quiet room's countdown reached 0: ask the server whether it really closed (someone may have just posted)
+  useEffect(() => {
+    if (quietRoom && timeLeft === 0) refetchRoom();
+  }, [quietRoom, timeLeft, refetchRoom]);
+
 
   /* ---------- Auto-scroll: follow new messages only when already at the bottom ---------- */
 
@@ -171,11 +296,18 @@ export default function RoomView() {
   const setUnreadAfter = useCallback((after: number | null) => setUnread({ key: seenKey, after }), [seenKey]);
   const unreadRef = useRef<HTMLDivElement>(null);
 
+  const badgeTitle = `${room?.name ?? urlName ?? "Room"} · FastShare`;
   const markSeen = useCallback(() => {
-    if (document.visibilityState !== "visible" || !atBottomRef.current) return;
-    const newest = messages.findLast((m) => !m.pending)?.created_at ?? 0;
-    if (newest > readSeen()) localStorage.setItem(seenKey, String(newest));
-  }, [messages, seenKey, readSeen]);
+    if (document.visibilityState === "visible" && atBottomRef.current) {
+      const newest = messages.findLast((m) => !m.pending)?.created_at ?? 0;
+      if (newest > readSeen()) localStorage.setItem(seenKey, String(newest));
+    }
+    // "(3) Room · FastShare" + favicon dot while there are messages I haven't seen
+    const seen = readSeen();
+    setTabBadge(messages.filter((m) => !m.mine && !m.pending && m.created_at > seen).length, badgeTitle);
+  }, [messages, seenKey, readSeen, badgeTitle]);
+
+  useEffect(() => clearTabBadge, []);
 
   useEffect(() => {
     markSeen();
@@ -219,23 +351,199 @@ export default function RoomView() {
     if (panel === "chat") requestAnimationFrame(() => scrollToBottom("auto"));
   }, [panel, scrollToBottom]);
 
+  /* ---------- Composer: restore draft, focus, type anywhere ---------- */
+
+  const roomReady = !!room && !closed;
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!roomReady || !el) return;
+    const draft = localStorage.getItem(`fastshare:draft:${roomCode}`);
+    if (draft && !el.innerText.trim()) {
+      el.innerHTML = sanitizeMessageHtml(draft);
+      requestAnimationFrame(() => setComposerEmpty(!el.innerText.trim()));
+    }
+    // Desktop: ready to type. Phones: don't pop the keyboard over the chat.
+    if (matchMedia("(hover: hover)").matches) caretToEnd(el);
+  }, [roomReady, roomCode]);
+
+  // Start typing anywhere on the page and it goes to the composer
+  useEffect(() => {
+    if (!roomReady || panel !== "chat") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.length !== 1 || e.key === " " || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(document.activeElement) || document.querySelector("[role=dialog],[role=alertdialog],[role=menu]")) return;
+      if (composerRef.current) caretToEnd(composerRef.current);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [roomReady, panel]);
+
+  /* ---------- Background-tab notifications (opt-in) ---------- */
+
+  useEffect(() => {
+    const on = typeof Notification !== "undefined" && Notification.permission === "granted" && localStorage.getItem("fastshare:notify") === "1";
+    requestAnimationFrame(() => setNotify(on));
+  }, []);
+
+  /** Only when the tab is hidden; nothing about the message content leaves the page. */
+  function notifyBackground(title: string, body: string) {
+    if (!notify || document.visibilityState === "visible" || typeof Notification === "undefined") return;
+    try {
+      const n = new Notification(title, { body, tag: `fastshare-${roomCode}`, icon: "/favicon.ico" });
+      n.onclick = () => {
+        window.focus();
+        n.close();
+      };
+    } catch {
+      // some mobile browsers only allow notifications from a service worker
+    }
+  }
+
+  const toggleNotify = async () => {
+    if (typeof Notification === "undefined" || !window.isSecureContext) {
+      return void toast.error("Notifications need a secure page (https or localhost).");
+    }
+    if (notify) {
+      localStorage.removeItem("fastshare:notify");
+      setNotify(false);
+      return void toast("Notifications off");
+    }
+    const perm = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
+    if (perm !== "granted") return void toast.error("Notifications are blocked for this site in your browser settings.");
+    localStorage.setItem("fastshare:notify", "1");
+    setNotify(true);
+    toast.success("You'll get a notification for new messages while this tab is in the background");
+  };
+
+  /* ---------- Burn after reading: tell the server what I've seen (throttled) ---------- */
+
+  const seenPostedRef = useRef(0);
+  const seenSinceRef = useRef<{ at: number; since: number }>({ at: 0, since: 0 });
+  const hasBurnFromOthers = messages.some((m) => m.burn && !m.mine);
+  useEffect(() => {
+    if (!hasBurnFromOthers || !activeCode) return;
+    const t = setInterval(() => {
+      const seen = readSeen();
+      if (seen <= seenPostedRef.current) return;
+      // Give the last reader ~20 s with a burn message before it disappears for everyone
+      if (seenSinceRef.current.at !== seen) seenSinceRef.current = { at: seen, since: Date.now() };
+      if (Date.now() - seenSinceRef.current.since < 20_000) return;
+      seenPostedRef.current = seen;
+      postSeen(activeCode, seen).catch(() => (seenPostedRef.current = 0));
+    }, 2000);
+    return () => clearInterval(t);
+  }, [hasBurnFromOthers, activeCode, readSeen]);
+
+  /* ---------- Direct send (device to device on the same network) ---------- */
+
+  const sendPeerRef = useRef(realtime.sendPeer);
+  const enqueueRef = useRef<(files: File[], once: boolean) => void>(() => {});
+  const nameRef = useRef(displayName);
+  const sentFilesRef = useRef(new Map<string, File>());
+  const pctRef = useRef(new Map<string, number>());
+
+  // One DirectSend per room page; its callbacks reach the latest render through refs
+  useEffect(() => {
+    const d: DirectSend = new DirectSend(
+      (to, data) => sendPeerRef.current(to, data),
+      () => nameRef.current,
+      {
+        onIncoming: (o) =>
+          toast(`${o.fromName} wants to send you a file`, {
+            id: o.id,
+            description: `${o.name} (${formatBytes(o.size)}), straight from their device`,
+            duration: 60_000,
+            action: { label: "Accept", onClick: () => d.accept(o.id) },
+            cancel: { label: "Decline", onClick: () => d.decline(o.id) },
+          }),
+        onProgress: (id, f) => {
+          const pct = Math.floor(f * 100);
+          if (pctRef.current.get(id) === pct) return;
+          pctRef.current.set(id, pct);
+          toast.loading(`Direct transfer ${pct}%`, { id });
+        },
+        onReceived: (id, file) => {
+          const url = URL.createObjectURL(file);
+          Object.assign(document.createElement("a"), { href: url, download: file.name }).click();
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+          toast.success(`Received ${file.name}`, { id, description: "Saved to your downloads. It never touched the server." });
+        },
+        onSent: (id) => {
+          sentFilesRef.current.delete(id);
+          toast.success("Sent directly", { id });
+        },
+        onFail: (id, reason) => {
+          const file = sentFilesRef.current.get(id);
+          sentFilesRef.current.delete(id);
+          toast.error(reason, {
+            id,
+            duration: 15_000,
+            action: file && file.size <= MAX_UPLOAD ? { label: "Upload to room instead", onClick: () => enqueueRef.current([file], false) } : undefined,
+          });
+        },
+      },
+      async () => {
+        const key = await roomKey(roomCode);
+        return key ? { encode: (n) => encryptText(key, n), decode: (n) => decryptText(key, n) } : null;
+      }
+    );
+    directRef.current = d;
+    return () => {
+      d.destroy();
+      directRef.current = null;
+    };
+  }, [roomCode]);
+
+  const handleSendDirect = (m: RoomDetailMember, file: File) => {
+    const d = directRef.current;
+    if (!d) return;
+    const id = d.offer(m.id, file);
+    sentFilesRef.current.set(id, file);
+    toast.loading(`Waiting for ${m.name} to accept ${file.name}…`, { id });
+  };
+
   /* ---------- Actions ---------- */
 
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(roomCode);
+  const handleCopyCode = async () => {
+    if (!(await copyText(roomCode))) return void toast.error(`Couldn't copy. The code is ${roomCode}`);
     setCopied(true);
     toast.success("Room code copied");
     setTimeout(() => setCopied(false), 1500);
   };
 
+  /** Invite link: share sheet on phones, clipboard elsewhere */
+  const handleInviteLink = async () => {
+    const k = room?.encrypted ? roomKeyText(roomCode) : null;
+    const url = window.location.origin + roomPath({ name: room?.name ?? urlName, code: roomCode }) + (k ? `#k=${k}` : "");
+    const r = await shareOrCopy({ title: room?.name ?? "FastShare room", text: `Join my FastShare room (code ${roomCode})`, url });
+    if (r === "copied") toast.success("Invite link copied", { description: room?.locked ? "The room is locked: unlock it so new people can join." : undefined });
+    else if (r === "failed") toast.error("Couldn't copy the link", { description: url });
+  };
+
+  const draftKey = `fastshare:draft:${roomCode}`;
+  const saveDraft = () => {
+    const el = composerRef.current;
+    if (!el) return;
+    if (el.innerText.trim() || el.querySelector("blockquote")) localStorage.setItem(draftKey, el.innerHTML);
+    else localStorage.removeItem(draftKey);
+  };
+
   const handleComposerInput = () => {
     const empty = !(composerRef.current?.innerText?.trim().length ?? 0);
     setComposerEmpty(empty);
+    saveDraft();
     if (empty) realtime.notifyStoppedTyping();
     else realtime.notifyTyping();
   };
 
   const handleComposerPaste = (e: React.ClipboardEvent) => {
+    // Pasted screenshots / copied files go to the room's files
+    const pasted = [...e.clipboardData.files];
+    if (pasted.length) {
+      e.preventDefault();
+      enqueueUploads(pasted.map(namePasted), false);
+      return;
+    }
     const html = e.clipboardData.getData("text/html");
     if (html) {
       e.preventDefault();
@@ -247,20 +555,38 @@ export default function RoomView() {
   const handleSendMessage = () => {
     const raw = composerRef.current?.innerHTML.trim() ?? "";
     if (!raw || raw === "<br>" || composerEmpty) return;
+    if (!online) return void toast.error("You're offline", { description: "Your message is kept here. Send it once you're back online." });
     const content = sanitizeMessageHtml(raw);
+    // Check only what I wrote, not a quoted message
+    const mine = composerRef.current?.cloneNode(true) as HTMLElement | undefined;
+    mine?.querySelectorAll("blockquote").forEach((q) => q.remove());
+    const label = detectSecret(mine?.textContent ?? "");
+    if (label) setSecretPrompt({ content, label });
+    else sendContent(content);
+  };
+
+  /** ttl: seconds until the message deletes itself */
+  const sendContent = (content: string, ttl?: number) => {
+    setSecretPrompt(null);
     // Optimistic: clear the composer and show the message right away
     if (composerRef.current) composerRef.current.innerHTML = "";
+    localStorage.removeItem(draftKey);
     setComposerEmpty(true);
     realtime.notifyStoppedTyping();
     setUnreadAfter(null); // replying means they've read it
     requestAnimationFrame(() => scrollToBottom("smooth"));
-    sendMessageMutation.mutate(content, {
+    const reply = replyTo;
+    const burn = burnNext;
+    setReplyTo(null);
+    setBurnNext(false);
+    sendMessageMutation.mutate({ content, ttl, replyTo: reply?.id, burn }, {
       onError: (err) => {
         toast.error(`Message not sent: ${err.message}`);
         // Give the text back so nothing is lost
         if (composerRef.current && !composerRef.current.innerText.trim()) {
           composerRef.current.innerHTML = content;
           setComposerEmpty(false);
+          saveDraft();
         }
       },
     });
@@ -275,12 +601,155 @@ export default function RoomView() {
     }
   };
 
-  const handleUpload = async (file: File) => {
+  /**
+   * One sequential queue for every way in (button, Files panel, drop, paste): progress per file,
+   * and a failed upload offers Retry instead of silently disappearing.
+   */
+  const enqueueUploads = (list: File[], once: boolean) => {
+    for (const file of list) {
+      // Encryption adds a few bytes; keep the stored file under the bucket's 50 MB cap
+      if (file.size > MAX_UPLOAD - (room?.encrypted ? E2EE_OVERHEAD : 0)) {
+        toast.error(`"${file.name}" is over 50 MB, the largest file a room can hold.`);
+        continue;
+      }
+      const id = ++uploadIdRef.current;
+      setUploads((u) => [...u, { id, name: file.name, progress: 0 }]);
+      uploadQueueRef.current = uploadQueueRef.current.then(async () => {
+        try {
+          await uploadFileMutation.mutateAsync({
+            file,
+            once,
+            onProgress: (progress) => setUploads((u) => u.map((j) => (j.id === id ? { ...j, progress } : j))),
+          });
+          toast.success(`Uploaded ${file.name}`, { description: panel === "chat" ? "It's in Files." : undefined });
+        } catch (err) {
+          toast.error(`${file.name} didn't upload`, {
+            description: (err as Error).message || "Try again.",
+            duration: 20_000,
+            action: { label: "Retry", onClick: () => enqueueUploads([file], once) },
+          });
+        } finally {
+          setUploads((u) => u.filter((j) => j.id !== id));
+        }
+      });
+    }
+  };
+
+  // Keep the long-lived callbacks (direct send) pointing at this render's functions
+  useEffect(() => {
+    sendPeerRef.current = realtime.sendPeer;
+    nameRef.current = displayName;
+    enqueueRef.current = enqueueUploads;
+  });
+
+  const handleSaveAll = async () => {
+    if (saving) return;
+    setSaving(true);
+    const id = toast.loading("Preparing your download…");
     try {
-      await uploadFileMutation.mutateAsync(file);
-      toast.success(`Uploaded ${file.name}`);
+      const r = await saveRoomZip(roomCode);
+      toast.success(`Saved ${r.messages} messages and ${r.files} files`, {
+        id,
+        description: r.failed.length ? `Couldn't fetch: ${r.failed.join(", ")}` : "One-time files aren't included.",
+      });
     } catch (err) {
-      toast.error((err as Error).message || "Upload failed. Try again.");
+      toast.error((err as Error).message || "Couldn't save the room", { id });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSummarize = async () => {
+    if (unreadAfter == null) return;
+    setSummary({ loading: true });
+    try {
+      const res = await summarizeRoom(roomCode, unreadAfter);
+      if (res.ok === false) throw new Error(res.error.message);
+      setSummary({ loading: false, text: res.data.summary });
+    } catch (err) {
+      setSummary(null);
+      toast.error((err as Error).message || "Couldn't summarize");
+    }
+  };
+
+  const handleToggleLock = run(
+    () => lockRoomMutation.mutateAsync(!room?.locked),
+    room?.locked ? "Room unlocked: people can join with the code" : "Room locked: nobody new can join"
+  );
+
+  // Warn at 5 and 1 minute left, once each (re-armed if the owner extends past them)
+  const warnedRef = useRef(new Set<number>());
+  useEffect(() => {
+    if (timeLeft == null || !room) return;
+    // Quiet rooms: one "unless someone posts" nudge at 1 minute of silence
+    const quietClose = room.idle_secs != null && room.expires_at < room.hard_expires_at;
+    if (quietClose) {
+      if (timeLeft > 60) warnedRef.current.delete(-60);
+      else if (timeLeft > 0 && !warnedRef.current.has(-60)) {
+        warnedRef.current.add(-60);
+        toast.warning("This room closes in 1 minute unless someone posts", { description: "It closes when it's been quiet for a while.", duration: 15_000 });
+        notifyBackground(`${room.name} closes in 1 minute`, "It closes when nobody posts. Save what you need.");
+      }
+    }
+    // The real limit (for quiet rooms, the hard limit) at 5 and 1 minute
+    const left = room.idle_secs != null ? Math.max(0, room.hard_expires_at - nowSec) : timeLeft;
+    for (const mark of [300, 60]) {
+      if (left > mark) warnedRef.current.delete(mark);
+      else if (left > 0 && !warnedRef.current.has(mark)) {
+        warnedRef.current.add(mark);
+        const when = mark === 300 ? "5 minutes" : "1 minute";
+        toast.warning(`This room closes in ${when}`, {
+          description: room.can_manage ? "Add time to keep it open." : "Everything in it will be deleted. Save what you need.",
+          duration: 15_000,
+          action: room.can_manage
+            ? { label: "Add 15 min", onClick: () => extendRoomMutation.mutate({ code: roomCode, minutes: 15 }) }
+            : { label: "Save all", onClick: () => handleSaveAll() },
+        });
+        notifyBackground(`${room.name} closes in ${when}`, "Save what you need before it's deleted.");
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fire on the tick only
+  }, [timeLeft]);
+
+  /** Reply: shows "Replying to …" above the composer; the message links back to the original */
+  const handleReply = (id: number, sender: string, content: string) => {
+    if (closed) return;
+    const text = (isHtml(content) ? htmlToPlainText(content) : content).replace(/\s+/g, " ").trim();
+    setReplyTo({ id, sender, text: text.length > 140 ? text.slice(0, 140) + "…" : text });
+    setPanel("chat");
+    if (composerRef.current) caretToEnd(composerRef.current);
+  };
+
+  const jumpTo = (id: number) => {
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) return void toast("That message is older than what's loaded here");
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("bg-primary/10");
+    setTimeout(() => el.classList.remove("bg-primary/10"), 1400);
+  };
+
+  const handleSetPin = async (pin: string | null) => {
+    try {
+      await settingsMutation.mutateAsync({ pin });
+      toast.success(pin ? "PIN set: new people need it to join" : "PIN removed");
+      setPinDialog(null);
+      setPinValue("");
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  };
+
+  const handleOwnerUploads = run(
+    () => settingsMutation.mutateAsync({ owner_uploads_only: !room?.owner_uploads_only }),
+    room?.owner_uploads_only ? "Everyone can upload again" : "Only owners can upload now"
+  );
+
+  const handleNewRoom = async () => {
+    try {
+      const r = await createRoomMutation.mutateAsync(generateRoomName());
+      router.push(roomPath(r));
+    } catch (err) {
+      toast.error((err as Error).message || "Couldn't create a room");
     }
   };
 
@@ -297,10 +766,20 @@ export default function RoomView() {
 
   const handleJoin = async () => {
     try {
-      await joinRoomMutation.mutateAsync(roomCode);
+      await joinRoomMutation.mutateAsync({ code: roomCode, pin: joinNeedsPin ? joinPin : undefined });
       await refetchRoom();
     } catch (err) {
-      toast.error(/expired/i.test((err as Error).message) ? "That room has closed." : (err as Error).message);
+      const kind = joinErrorKind(err);
+      if (kind === "pin-required") return setJoinNeedsPin(true);
+      if (kind === "pin-wrong") setJoinNeedsPin(true);
+      toast.error(
+        kind === "expired" ? "That room has closed."
+          : kind === "pin-locked" ? "Too many wrong PINs: the room locked itself."
+          : kind === "locked" ? "This room is locked by its owner."
+          : kind === "pin-wrong" ? "That PIN isn't right."
+          : kind === "removed" ? "You were removed from this room."
+          : (err as Error).message
+      );
     }
   };
 
@@ -319,6 +798,7 @@ export default function RoomView() {
     const unreadCount = messages.filter(isUnread).length;
     let unreadPlaced = false;
     for (const msg of messages) {
+      if (msg.expires_at && msg.expires_at <= nowSec) continue;
       if (!unreadPlaced && isUnread(msg)) {
         unreadPlaced = true;
         items.push({ kind: "unread", key: "unread", count: unreadCount });
@@ -331,7 +811,7 @@ export default function RoomView() {
       prev = msg;
     }
     return items;
-  }, [messages, unreadAfter]);
+  }, [messages, unreadAfter, nowSec]);
 
   /* ---------- Not a member / missing room ---------- */
 
@@ -356,7 +836,25 @@ export default function RoomView() {
                   can see your messages and files.
                 </p>
                 <p className="mt-4 font-mono text-lg tracking-[0.2em]">{roomCode}</p>
-                <Button className="mt-6 h-11 w-full" onClick={handleJoin} disabled={joinRoomMutation.isPending}>
+                {joinNeedsPin && (
+                  <div className="mt-5 text-left">
+                    <label htmlFor="join-pin" className="text-sm font-medium">
+                      This room needs a PIN
+                    </label>
+                    <Input
+                      id="join-pin"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      autoFocus
+                      placeholder="4-8 digits"
+                      value={joinPin}
+                      onChange={(e) => setJoinPin(e.target.value.replace(/\D/g, "").slice(0, 8))}
+                      onKeyDown={(e) => e.key === "Enter" && joinPin.length >= 4 && handleJoin()}
+                      className="mt-1.5 h-11 font-mono text-lg tracking-[0.3em]"
+                    />
+                  </div>
+                )}
+                <Button className="mt-6 h-11 w-full" onClick={handleJoin} disabled={joinRoomMutation.isPending || (joinNeedsPin && joinPin.length < 4)}>
                   {joinRoomMutation.isPending ? "Joining…" : "Join room"}
                 </Button>
               </>
@@ -377,8 +875,63 @@ export default function RoomView() {
     );
   }
 
+  if (room && needsKey && !closed) {
+    const secure = e2eeSupported();
+    return (
+      <div className="flex min-h-dvh flex-col">
+        <header className="flex h-14 items-center justify-between border-b px-2 sm:px-4">
+          <Button variant="ghost" size="sm" onClick={() => router.push("/")}>
+            <ArrowLeft />
+            All rooms
+          </Button>
+          <ThemeToggle />
+        </header>
+        <main className="flex flex-1 items-center justify-center p-6">
+          <div className="w-full max-w-sm text-center">
+            <ShieldCheck className="mx-auto size-8 text-muted-foreground" />
+            <h1 className="mt-3 text-xl font-semibold tracking-tight">{room.name} is end-to-end encrypted</h1>
+            {secure ? (
+              <>
+                <p className="mt-2 text-sm text-muted-foreground">
+                  Its key is in the full invite link (the part after #), and this browser doesn&apos;t have it yet. Paste the link here.
+                </p>
+                <form
+                  className="mt-5 space-y-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const k = keyFromLink(keyInput);
+                    if (!k) return void toast.error("That link has no key. Ask for the full invite link.");
+                    saveRoomKey(roomCode, k);
+                    setKeyInput("");
+                    setKeyVersion((v) => v + 1);
+                  }}
+                >
+                  <Input value={keyInput} onChange={(e) => setKeyInput(e.target.value)} placeholder="https://…/room/…#k=…" aria-label="Full invite link" />
+                  <Button type="submit" className="h-11 w-full" disabled={!keyInput.trim()}>
+                    Unlock room
+                  </Button>
+                </form>
+              </>
+            ) : (
+              <p className="mt-2 text-sm text-muted-foreground">
+                Encrypted rooms need a secure page. Open this room over https (or on localhost); plain http addresses like this one can&apos;t decrypt it.
+              </p>
+            )}
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   const roomName = room?.name ?? urlName;
   const isOwner = !!room?.owner;
+  const canManage = !!room?.can_manage;
+  const uploadsBlocked = !!room?.owner_uploads_only && !canManage;
+  const invitePath = roomPath({ name: roomName, code: roomCode }) + (room?.encrypted && roomKeyRaw ? `#k=${roomKeyRaw}` : "");
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  const seenAt = readSeen();
+  const newBelow = showScrollButton ? messages.filter((m) => !m.mine && !m.pending && m.created_at > seenAt).length : 0;
+  const uploadPct = uploads.length ? Math.round((uploads[0].progress * 100)) : 0;
 
   const timer = (
     <span className={cn("font-mono text-sm tabular-nums", lowTime && "text-warning", closed && "text-destructive")}>
@@ -412,10 +965,72 @@ export default function RoomView() {
               {roomCode}
               {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
             </button>
+            {room?.locked && (
+              <span className="ml-2 inline-flex items-center gap-0.5 text-xs text-muted-foreground" title="Locked: nobody new can join">
+                <Lock className="size-3" />
+                Locked
+              </span>
+            )}
+            {room?.encrypted && (
+              <span className="ml-2 inline-flex items-center gap-0.5 text-xs text-success" title="End-to-end encrypted: the server can't read messages, notes or files">
+                <ShieldCheck className="size-3" />
+                <span className="hidden sm:inline">Encrypted</span>
+              </span>
+            )}
+            {room?.has_pin && (
+              <span className="ml-2 hidden items-center gap-0.5 text-xs text-muted-foreground sm:inline-flex" title="New people need a PIN to join">
+                <KeyRound className="size-3" />
+                PIN
+              </span>
+            )}
+            {room?.idle_secs != null && (
+              <span className="ml-2 hidden items-center gap-0.5 text-xs text-muted-foreground sm:inline-flex" title={`Closes after ${room.idle_secs / 60} quiet minutes`}>
+                <Hourglass className="size-3" />
+                Closes when quiet
+              </span>
+            )}
           </div>
 
-          {isOwner && !closed ? (
-            <DropdownMenu>
+          {room && !closed && (
+            <>
+              {canManage && lowTime && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 shrink-0 border-warning/50 text-warning hover:text-warning"
+                  disabled={extendRoomMutation.isPending}
+                  onClick={run(() => extendRoomMutation.mutateAsync({ code: roomCode, minutes: 15 }), "Added 15 minutes")}
+                >
+                  <Plus />
+                  15 min
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                className={cn("size-9 shrink-0", notify && "text-primary")}
+                onClick={toggleNotify}
+                aria-pressed={notify}
+                aria-label={notify ? "Turn off notifications" : "Notify me about new messages"}
+                title={notify ? "Notifications on (while this tab is in the background)" : "Notify me about new messages"}
+              >
+                {notify ? <Bell /> : <BellOff />}
+              </Button>
+              <Button variant="ghost" className="h-9 shrink-0 gap-1.5 px-2 md:px-2.5" onClick={() => setQrOpen(true)} aria-label="Invite people: link and QR code" title="Invite: link and QR code">
+                <UserPlus />
+                <span className="hidden md:inline">Invite</span>
+              </Button>
+              <Button variant="ghost" className="h-9 shrink-0 gap-1.5 px-2 md:px-2.5" onClick={handleSaveAll} disabled={saving} aria-label="Save chat and files as a zip" title="Download the chat and all files as one zip">
+                {saving ? <Loader2 className="animate-spin" /> : <FolderDown />}
+                <span className="hidden md:inline">Save</span>
+              </Button>
+            </>
+          )}
+
+          {canManage && !closed ? (
+            // modal={false}: this menu opens the delete dialog; a modal menu + dialog leaves
+            // pointer-events:none stuck on <body> after navigating away (Radix bug)
+            <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" className="h-9 gap-1 px-2.5" aria-label="Room time and options">
                   {timer}
@@ -435,10 +1050,27 @@ export default function RoomView() {
                   </DropdownMenuItem>
                 ))}
                 <DropdownMenuSeparator />
-                <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setDeleteDialogOpen(true)}>
-                  <Trash2 className="mr-2 size-4" />
-                  Delete room…
+                <DropdownMenuItem onClick={handleToggleLock} disabled={lockRoomMutation.isPending}>
+                  {room?.locked ? <LockOpen className="mr-2 size-4" /> : <Lock className="mr-2 size-4" />}
+                  {room?.locked ? "Unlock room" : "Lock room (no new people)"}
                 </DropdownMenuItem>
+                {isOwner && (
+                  <>
+                    <DropdownMenuItem onClick={() => (room?.has_pin ? handleSetPin(null) : setPinDialog("set"))} disabled={settingsMutation.isPending}>
+                      <KeyRound className="mr-2 size-4" />
+                      {room?.has_pin ? "Remove PIN" : "Require a PIN…"}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={handleOwnerUploads} disabled={settingsMutation.isPending}>
+                      <Upload className="mr-2 size-4" />
+                      {room?.owner_uploads_only ? "Let everyone upload" : "Only owners can upload"}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem className="text-destructive focus:text-destructive" onClick={() => setDeleteDialogOpen(true)}>
+                      <Trash2 className="mr-2 size-4" />
+                      Delete room…
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           ) : (
@@ -462,11 +1094,12 @@ export default function RoomView() {
         </div>
 
         {/* Mobile panels */}
-        <nav className="grid grid-cols-3 lg:hidden" aria-label="Room sections">
+        <nav className="grid grid-cols-4 lg:hidden" aria-label="Room sections">
           {(
             [
               ["chat", "Chat", null],
               ["files", "Files", files.length],
+              ["notes", "Notes", null],
               ["people", "People", room?.member_count ?? 0],
             ] as const
           ).map(([key, label, count]) => (
@@ -476,7 +1109,7 @@ export default function RoomView() {
               aria-current={panel === key ? "page" : undefined}
               className={cn(
                 "relative h-11 text-sm font-medium text-muted-foreground transition-colors",
-                panel === key && "text-foreground after:absolute after:inset-x-6 after:bottom-0 after:h-0.5 after:bg-foreground"
+                panel === key && "text-foreground after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-foreground"
               )}
             >
               {label}
@@ -488,11 +1121,50 @@ export default function RoomView() {
 
       <div className="flex min-h-0 flex-1">
         {/* Chat */}
-        <section aria-label="Chat" className={cn("relative min-w-0 flex-1 flex-col", panel === "chat" ? "flex" : "hidden lg:flex")}>
+        <section
+          aria-label="Chat"
+          className={cn(
+            "relative min-w-0 flex-1 flex-col",
+            panel === "chat" ? "flex" : "hidden lg:flex",
+            droppingFile && "after:pointer-events-none after:absolute after:inset-3 after:z-10 after:rounded-2xl after:border-2 after:border-dashed after:border-primary after:bg-primary/5"
+          )}
+          onDragOver={(e) => {
+            if (closed || !room || !e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            setDroppingFile(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) setDroppingFile(false);
+          }}
+          onDrop={(e) => {
+            if (!droppingFile) return;
+            e.preventDefault();
+            setDroppingFile(false);
+            enqueueUploads([...e.dataTransfer.files], false);
+          }}
+        >
           {closed && (
-            <div className="border-b bg-card px-4 py-3 text-sm" role="status">
-              <span className="font-medium">This room has closed.</span>{" "}
-              <span className="text-muted-foreground">Its messages and files have been removed.</span>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-card px-4 py-3 text-sm" role="status">
+              <p className="min-w-0 flex-1">
+                <span className="font-medium">This room has closed.</span>{" "}
+                <span className="text-muted-foreground">Its messages and files have been removed.</span>
+              </p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" onClick={() => router.push("/")}>
+                  Your rooms
+                </Button>
+                <Button size="sm" onClick={handleNewRoom} disabled={createRoomMutation.isPending}>
+                  {createRoomMutation.isPending ? <Loader2 className="animate-spin" /> : <Plus />}
+                  Start a new room
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {!online && (
+            <div className="flex items-center gap-2 border-b bg-warning/10 px-4 py-2 text-sm text-warning" role="status">
+              <WifiOff className="size-4 shrink-0" />
+              You&apos;re offline. Messages won&apos;t send until you reconnect; your draft is kept.
             </div>
           )}
 
@@ -521,15 +1193,53 @@ export default function RoomView() {
                     {roomCode}
                   </button>
                   <span className="mt-2 text-xs text-muted-foreground">{copied ? "Copied" : "Click to copy"}</span>
+                  <div className="mt-6 flex flex-wrap justify-center gap-2">
+                    <Button size="sm" variant="outline" onClick={handleInviteLink}>
+                      <Link2 />
+                      Copy invite link
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => setQrOpen(true)}>
+                      <QrCode />
+                      QR code
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => attachRef.current?.click()}>
+                      <Upload />
+                      Share a file
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 <div className="mt-auto">
                   {chatItems.map((item) =>
                     item.kind === "unread" ? (
-                      <div key={item.key} ref={unreadRef} className="my-4 flex justify-center" role="status">
-                        <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
-                          {item.count} unread {item.count === 1 ? "message" : "messages"}
-                        </span>
+                      <div key={item.key} ref={unreadRef} className="my-4 flex flex-col items-center gap-2" role="status">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
+                            {item.count} unread {item.count === 1 ? "message" : "messages"}
+                          </span>
+                          {item.count >= 3 && !summary?.text && !room?.encrypted && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 gap-1 rounded-full px-2.5 text-xs"
+                              onClick={handleSummarize}
+                              disabled={summary?.loading}
+                              title="Sends these messages to an AI model to summarize them"
+                            >
+                              {summary?.loading ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3" />}
+                              {summary?.loading ? "Summarizing…" : "Summarize"}
+                            </Button>
+                          )}
+                        </div>
+                        {summary?.text && (
+                          <div className="w-full max-w-md rounded-xl border bg-card px-4 py-3 text-sm">
+                            <p className="mb-1 flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                              <Sparkles className="size-3" />
+                              What you missed
+                            </p>
+                            <p className="whitespace-pre-wrap leading-relaxed">{summary.text}</p>
+                          </div>
+                        )}
                       </div>
                     ) : item.kind === "separator" ? (
                       <div key={item.key} className="my-5 flex items-center gap-3 text-xs text-muted-foreground first:mt-0">
@@ -550,6 +1260,24 @@ export default function RoomView() {
                         }}
                         messageId={item.msg.pending ? undefined : item.msg.id}
                         pending={item.msg.pending}
+                        // No link previews in encrypted rooms: a preview would send the URL to the server
+                        roomCode={room?.encrypted ? undefined : roomCode}
+                        expiresIn={item.msg.expires_at ? item.msg.expires_at - nowSec : null}
+                        burn={item.msg.burn}
+                        reactions={item.msg.reactions}
+                        onReact={closed ? undefined : (emoji) => toggleReaction.mutate({ id: item.msg.id, emoji }, { onError: (err) => toast.error(err.message) })}
+                        onReply={closed ? undefined : () => handleReply(item.msg.id, item.msg.sender_name || "Member", item.msg.content)}
+                        replyTo={
+                          item.msg.reply_to == null
+                            ? undefined
+                            : (() => {
+                                const p = byId.get(item.msg.reply_to);
+                                if (!p) return null;
+                                const t = isHtml(p.content) ? htmlToPlainText(p.content) : p.content;
+                                return { id: p.id, sender: p.sender_name || "Member", text: t.length > 90 ? t.slice(0, 90) + "…" : t };
+                              })()
+                        }
+                        onJumpTo={jumpTo}
                         onEdit={(id, content) =>
                           run(() => updateMessageMutation.mutateAsync({ id, content }), "Message updated")()
                         }
@@ -573,7 +1301,7 @@ export default function RoomView() {
               className="absolute bottom-24 left-1/2 h-8 -translate-x-1/2 rounded-full bg-card shadow-md"
             >
               <ArrowDown />
-              Latest
+              {newBelow ? `${newBelow} new` : "Latest"}
             </Button>
           )}
 
@@ -581,7 +1309,24 @@ export default function RoomView() {
           <div className="shrink-0 px-3 pb-3 sm:px-6 sm:pb-5">
             {/* Fixed-height slot so the layout never jumps when someone starts typing */}
             <div className="mx-auto flex h-6 max-w-3xl items-center px-1" aria-live="polite">
-              {typingLabel && (
+              {uploads.length > 0 ? (
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Loader2 className="size-3 animate-spin" />
+                  Uploading {uploads[0].name}
+                  {uploadPct ? ` · ${uploadPct}%` : ""}
+                  {uploads.length > 1 ? ` (+${uploads.length - 1} more)` : ""}
+                </span>
+              ) : replyTo ? (
+                <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                  <Reply className="size-3 shrink-0" />
+                  <span className="min-w-0 truncate">
+                    Replying to <span className="font-medium text-foreground">{replyTo.sender}</span>: {replyTo.text}
+                  </span>
+                  <button type="button" onClick={() => setReplyTo(null)} className="shrink-0 rounded p-0.5 hover:text-foreground" aria-label="Cancel reply" title="Cancel reply (Esc)">
+                    <X className="size-3.5" />
+                  </button>
+                </span>
+              ) : typingLabel && (
                 <TextShimmer
                   text={typingLabel}
                   duration={1.8}
@@ -593,10 +1338,32 @@ export default function RoomView() {
             </div>
             <div
               className={cn(
-                "mx-auto flex max-w-3xl items-end gap-2 rounded-2xl border bg-card p-1.5 pl-4 shadow-[0_1px_2px_rgba(0,0,0,0.04)] focus-within:border-foreground/25",
+                "mx-auto flex max-w-3xl items-end gap-1 rounded-2xl border bg-card p-1.5 pl-4 shadow-[0_1px_2px_rgba(0,0,0,0.04)] focus-within:border-foreground/25",
                 closed && "pointer-events-none opacity-50"
               )}
             >
+              <input
+                ref={attachRef}
+                type="file"
+                multiple
+                className="sr-only"
+                tabIndex={-1}
+                onChange={(e) => {
+                  enqueueUploads([...(e.target.files ?? [])], false);
+                  e.target.value = "";
+                }}
+              />
+              <Button
+                variant="ghost"
+                size="icon"
+                className="-ml-2.5 size-9 shrink-0 rounded-xl text-muted-foreground"
+                onClick={() => attachRef.current?.click()}
+                disabled={closed || !room || uploadsBlocked}
+                aria-label="Attach files"
+                title="Attach files (or paste / drop them here)"
+              >
+                <Paperclip />
+              </Button>
               <div className="relative min-w-0 flex-1 py-1.5">
                 <div
                   ref={composerRef}
@@ -608,6 +1375,7 @@ export default function RoomView() {
                   onInput={handleComposerInput}
                   onPaste={handleComposerPaste}
                   onKeyDown={(e) => {
+                    if (e.key === "Escape" && replyTo) setReplyTo(null);
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       handleSendMessage();
@@ -622,6 +1390,18 @@ export default function RoomView() {
                 )}
               </div>
               <Button
+                variant="ghost"
+                size="icon"
+                className={cn("size-9 shrink-0 rounded-xl", burnNext ? "bg-warning/15 text-warning hover:text-warning" : "text-muted-foreground")}
+                onClick={() => setBurnNext((v) => !v)}
+                disabled={closed || !room}
+                aria-pressed={burnNext}
+                aria-label="Burn after reading"
+                title={burnNext ? "On: the next message is deleted once everyone has seen it" : "Burn after reading: delete the next message once everyone has seen it"}
+              >
+                <Flame />
+              </Button>
+              <Button
                 onClick={handleSendMessage}
                 disabled={composerEmpty || sendMessageMutation.isPending || closed}
                 size="icon"
@@ -631,10 +1411,10 @@ export default function RoomView() {
                 <ArrowUp />
               </Button>
             </div>
-            <div className="mx-auto mt-1.5 hidden max-w-3xl items-center justify-between px-1 text-xs text-muted-foreground sm:flex">
-              <span>Enter to send, Shift + Enter for a new line</span>
+            <div className="mx-auto mt-1.5 flex max-w-3xl items-center justify-between px-1 text-xs text-muted-foreground">
+              <span className="hidden sm:inline">Enter to send, Shift + Enter for a new line. Paste or drop files to share them.</span>
               {room && !closed && (
-                <span className="inline-flex items-center gap-1.5" title={live ? "Updates arrive instantly" : "Reconnecting; checking for updates every few seconds"}>
+                <span className="ml-auto inline-flex items-center gap-1.5" title={live ? "Updates arrive instantly" : "Reconnecting; checking for updates every few seconds"}>
                   <span className={cn("size-1.5 rounded-full", live ? "bg-success" : "animate-pulse bg-warning")} />
                   {live ? "Live" : "Connecting…"}
                 </span>
@@ -643,7 +1423,7 @@ export default function RoomView() {
           </div>
         </section>
 
-        {/* Files + people: side column on desktop, tabs on mobile */}
+        {/* Files / notes + people: side column on desktop, tabs on mobile */}
         <aside
           className={cn(
             "min-h-0 w-full shrink-0 flex-col border-l-0 bg-card/50 lg:flex lg:w-[340px] lg:border-l xl:w-[380px]",
@@ -651,61 +1431,140 @@ export default function RoomView() {
           )}
         >
           <div className={cn("min-h-0 flex-1 flex-col", panel === "people" ? "hidden lg:flex" : "flex")}>
-            <FilesPanel
-              files={files}
-              loading={filesLoading && !!activeCode}
-              disabled={closed || !room}
-              canDelete={isOwner}
-              onUpload={handleUpload}
-              onDownload={(id, filename) => downloadFile(id, filename)}
-              onOpen={(id) => window.open(`/api/files/${id}/download`, "_blank", "noopener")}
-              onDelete={(id) => run(() => deleteFileMutation.mutateAsync(id), "File deleted")()}
-            />
+            {/* Desktop: Files / Notes switch (phones use the tabs at the top) */}
+            <div className="hidden gap-1 px-3 pt-3 lg:flex" role="tablist" aria-label="Side panel">
+              {(["files", "notes"] as const).map((k) => (
+                <button
+                  key={k}
+                  role="tab"
+                  aria-selected={sidePanel === k}
+                  onClick={() => setSidePanel(k)}
+                  className={cn(
+                    "h-8 rounded-md px-3 text-sm font-medium transition-colors",
+                    sidePanel === k ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {k === "files" ? `Files${files.length ? ` ${files.length}` : ""}` : "Notes"}
+                </button>
+              ))}
+            </div>
+            <div className={cn("min-h-0 flex-1 flex-col", panel === "files" ? "flex" : "hidden", sidePanel === "files" ? "lg:flex" : "lg:hidden")}>
+              {uploadsBlocked && (
+                <p className="mx-4 mt-3 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">Only the room&apos;s owners can upload here.</p>
+              )}
+              <FilesPanel
+                files={files}
+                loading={filesLoading && !!activeCode}
+                disabled={closed || !room || uploadsBlocked}
+                canDelete={canManage}
+                uploads={uploads}
+                onUpload={enqueueUploads}
+                onDownload={(id, filename) => downloadFile(id, filename)}
+                onOpen={setPreviewFile}
+                onDelete={(id) => run(() => deleteFileMutation.mutateAsync(id), "File deleted")()}
+              />
+            </div>
+            <div className={cn("min-h-0 flex-1 flex-col", panel === "notes" ? "flex" : "hidden", sidePanel === "notes" ? "lg:flex" : "lg:hidden")}>
+              <NotesPanel key={activeCode} roomCode={activeCode} disabled={closed || !activeCode} remoteVersion={notesVersion} />
+            </div>
           </div>
 
-          <section
-            aria-label="People"
-            className={cn("shrink-0 px-4 py-4 lg:max-h-[45%] lg:overflow-y-auto lg:border-t", panel === "files" && "hidden lg:block")}
-          >
-            <h2 className="text-sm font-semibold max-lg:sr-only">
-              People <span className="font-normal tabular-nums text-muted-foreground">{room?.member_count ?? ""}</span>
-            </h2>
-            <ul className="space-y-0.5 lg:mt-2">
-              {room?.members.map((m) => (
-                <li key={m.id} className="flex items-center gap-2.5 py-1.5 text-sm">
-                  <span className="relative shrink-0">
-                    <Avatar name={m.name} className="size-7 text-[10px]" />
-                    {realtime.onlineIds.has(m.id) && (
-                      <span className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-card bg-success" title="Online" />
-                    )}
-                  </span>
-                  <span className="min-w-0 truncate">
-                    {m.name}
-                    {m.me && <span className="text-muted-foreground"> (you)</span>}
-                  </span>
-                  {m.role === "owner" && <span className="ml-auto shrink-0 text-xs text-muted-foreground">Owner</span>}
-                </li>
-              ))}
-            </ul>
-
-            <div className="mt-4 rounded-lg border bg-background p-3">
-              <p className="text-xs text-muted-foreground">Invite people with this code</p>
-              <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="font-mono text-lg tracking-[0.2em]">{roomCode}</span>
-                <Button variant="ghost" size="sm" className="h-8" onClick={handleCopyCode}>
-                  {copied ? <Check className="text-success" /> : <Copy />}
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
-            </div>
-
-            <div className="mt-4 sm:hidden">
-              <p className="px-0.5 text-xs text-muted-foreground">Your name in this room</p>
-              <DisplayNameBadge block className="-mx-2 mt-1" />
-            </div>
-          </section>
+          <PeoplePanel
+            className={cn("lg:max-h-[45%] lg:overflow-y-auto lg:border-t", panel !== "people" && "hidden lg:block")}
+            members={room?.members ?? []}
+            memberCount={room?.member_count ?? 0}
+            onlineIds={realtime.onlineIds}
+            roomCode={roomCode}
+            isOwner={isOwner}
+            canManage={canManage}
+            copied={copied}
+            canSendDirect={directSendSupported() && live && !closed}
+            onCopyCode={handleCopyCode}
+            onCopyLink={handleInviteLink}
+            onShowQr={() => setQrOpen(true)}
+            onSetRole={(m, role) =>
+              memberActions.setRole.mutate(
+                { id: m.id, role },
+                {
+                  onSuccess: () => toast.success(role === "admin" ? `${m.name} is now a co-owner` : `${m.name} is no longer a co-owner`),
+                  onError: (err) => toast.error(err.message),
+                }
+              )
+            }
+            onRemove={(m) =>
+              memberActions.remove.mutate(m.id, {
+                onSuccess: () =>
+                  toast.success(`Removed ${m.name}`, {
+                    description: room?.encrypted ? "They can't rejoin. They still have the room key from their invite link." : "They can't rejoin with the code.",
+                  }),
+                onError: (err) => toast.error(err.message),
+              })
+            }
+            onSendDirect={handleSendDirect}
+          />
         </aside>
       </div>
+
+      <QrInviteDialog
+        open={qrOpen}
+        onOpenChange={setQrOpen}
+        path={invitePath}
+        code={roomCode}
+        locked={room?.locked}
+      />
+
+      <FilePreviewDialog
+        file={previewFile}
+        onClose={() => setPreviewFile(null)}
+        onDownload={(id, name) => downloadFile(id, name)}
+        loadBlob={room?.encrypted ? loadEncryptedBlob : undefined}
+      />
+
+      <AlertDialog open={pinDialog === "set"} onOpenChange={(o) => !o && setPinDialog(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Require a PIN to join</AlertDialogTitle>
+            <AlertDialogDescription>
+              New people will need the code and this PIN. People already in the room aren&apos;t affected. 10 wrong tries lock the room.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <Input
+            inputMode="numeric"
+            autoComplete="off"
+            autoFocus
+            placeholder="4-8 digits"
+            value={pinValue}
+            onChange={(e) => setPinValue(e.target.value.replace(/\D/g, "").slice(0, 8))}
+            onKeyDown={(e) => e.key === "Enter" && pinValue.length >= 4 && handleSetPin(pinValue)}
+            className="h-11 font-mono text-lg tracking-[0.3em]"
+            aria-label="New PIN"
+          />
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <Button disabled={pinValue.length < 4 || settingsMutation.isPending} onClick={() => handleSetPin(pinValue)}>
+              Set PIN
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={!!secretPrompt} onOpenChange={(o) => !o && setSecretPrompt(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>This looks like a {secretPrompt?.label}</AlertDialogTitle>
+            <AlertDialogDescription>
+              Everyone in this room can see it, and anyone who joins later too. Send it so it deletes itself after 5 minutes?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="gap-2 sm:gap-0">
+            <AlertDialogCancel>Edit message</AlertDialogCancel>
+            <Button variant="outline" onClick={() => secretPrompt && sendContent(secretPrompt.content)}>
+              Send normally
+            </Button>
+            <Button onClick={() => secretPrompt && sendContent(secretPrompt.content, 300)}>Delete after 5 min</Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <AlertDialogContent>
