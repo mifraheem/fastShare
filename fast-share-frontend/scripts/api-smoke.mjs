@@ -293,7 +293,7 @@ const lp = await call(member, "GET", `/rooms/${s2}/link-preview?url=${encodeURIC
 assert.equal(lp.json?.data?.title, "Example Domain");
 step("link preview (SSRF targets refused, real page works)");
 
-// summary: 503 without AI Gateway credentials, 200 with
+// summary: 503 without GROQ_API_KEY, 200 with
 const sum = await call(owner, "POST", `/rooms/${s2}/summary`, { since: 0 });
 assert.ok([200, 503].includes(sum.status), `summary status ${sum.status}`);
 step(`summary (${sum.status === 503 ? "not configured: 503" : "ok"})`);
