@@ -57,14 +57,14 @@ const TEMPLATES: { id: string; label: string; hint: string; Icon: typeof Zap; se
 /**
  * Native select (phones get their own picker, nothing to load) with the browser's arrow and
  * focus outline swapped for ours. Same width for both, so the right edges line up.
- * 16px text on phones stops iOS Safari zooming in when it's tapped.
+ * 16px text on touch screens stops iOS Safari zooming in when it's tapped.
  */
 function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <span className="relative w-[8.75rem] shrink-0">
       <select
         {...props}
-        className="h-10 w-full cursor-pointer appearance-none rounded-md border border-input bg-background pl-3 pr-9 text-base transition-colors hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:h-9 sm:text-sm"
+        className="h-10 w-full cursor-pointer appearance-none rounded-md border border-input bg-background pl-3 pr-9 text-base transition-colors [@media(pointer:fine)]:text-sm hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:h-9"
       />
       <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
     </span>
@@ -122,7 +122,7 @@ function CreateRoomForm({ onCancel, onCreateRoom, loading }: { onCancel: () => v
               onChange={(e) => setRoomName(e.target.value.slice(0, ROOM_NAME_MAX_LENGTH))}
               maxLength={ROOM_NAME_MAX_LENGTH}
               autoComplete="off"
-              className="h-10 text-base sm:text-sm"
+              className="h-10"
             />
             <Button type="button" variant="outline" size="icon" className="size-10 shrink-0" onClick={() => setRoomName(generateRoomName())} aria-label="Suggest another name" title="Suggest another name">
               <Shuffle />
@@ -221,7 +221,7 @@ function CreateRoomForm({ onCancel, onCreateRoom, loading }: { onCancel: () => v
                     value={pin}
                     onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 8))}
                     // ml-7 = checkbox + gap, so the field lines up with the text above
-                    className="ml-7 h-9 w-[calc(100%-1.75rem)] max-w-44 font-mono text-base tracking-[0.3em] placeholder:font-sans placeholder:tracking-normal sm:text-sm"
+                    className="ml-7 h-9 w-[calc(100%-1.75rem)] max-w-44 font-mono text-base tracking-[0.3em] placeholder:font-sans placeholder:tracking-normal [@media(pointer:fine)]:text-sm"
                     aria-label="Room PIN"
                     aria-invalid={!pinValid || undefined}
                   />

@@ -124,7 +124,7 @@ export function NotesPanel({ roomCode, disabled, remoteVersion }: NotesPanelProp
         maxLength={20000}
         placeholder={loaded ? "Wi-Fi password, an address, a to-do list… Anything the room should keep handy." : "Loading…"}
         aria-label="Shared notes"
-        className="min-h-[200px] flex-1 resize-none rounded-lg border bg-background p-3 font-mono text-[13px] leading-relaxed outline-none focus:border-foreground/30 disabled:opacity-60"
+        className="min-h-[200px] flex-1 resize-none rounded-lg border bg-background p-3 font-mono text-base leading-relaxed [@media(pointer:fine)]:text-[13px] outline-none focus:border-foreground/30 disabled:opacity-60"
       />
     </section>
   );

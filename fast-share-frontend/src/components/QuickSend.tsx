@@ -306,7 +306,7 @@ function ShareActions({ path, code }: { path: string; code: string }) {
     if (qr) return setQr(null);
     // Loaded only when asked for: keeps the qrcode library off the first page load
     const QRCode = (await import("qrcode")).default;
-    setQr(await QRCode.toString(url, { type: "svg", margin: 1, errorCorrectionLevel: "M" }));
+    setQr(await QRCode.toString(url, { type: "svg", margin: 4, errorCorrectionLevel: "M" }));
   };
 
   return (
@@ -332,7 +332,7 @@ function ShareActions({ path, code }: { path: string; code: string }) {
       </div>
       {qr && (
         <div
-          className="qs-pop mx-auto aspect-square w-full max-w-[200px] rounded-xl bg-white p-3 [&_svg]:h-full [&_svg]:w-full"
+          className="qs-pop mx-auto aspect-square w-full max-w-[200px] rounded-xl bg-white p-0.5 [&_svg]:h-full [&_svg]:w-full"
           role="img"
           aria-label={`QR code for room ${code}`}
           // SVG generated locally by the qrcode library from our own URL

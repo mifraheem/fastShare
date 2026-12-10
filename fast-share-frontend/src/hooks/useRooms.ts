@@ -62,7 +62,9 @@ export function useRoomDetail(roomCode: string | undefined) {
       return assertOk(res);
     },
     enabled: !!roomCode,
-    retry: 1,
+    // Retry only what might be a blip. "Not a member" / "not found" / "expired" are answers:
+    // retrying them just kept a visitor from a scanned QR waiting ~1 s for the Join screen.
+    retry: (count, err) => count < 1 && !/not a room member|not found|expired|removed/i.test(err.message),
     refetchInterval: 60_000, // safety net; realtime "room" signals refresh it immediately
   });
 }

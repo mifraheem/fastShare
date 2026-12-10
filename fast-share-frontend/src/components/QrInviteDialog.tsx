@@ -28,7 +28,7 @@ export function QrInviteDialog({ open, onOpenChange, path, code, locked }: QrInv
     if (!open) return;
     const full = window.location.origin + path;
     let cancelled = false;
-    QRCode.toString(full, { type: "svg", margin: 1, errorCorrectionLevel: "M" }).then((s) => {
+    QRCode.toString(full, { type: "svg", margin: 4, errorCorrectionLevel: "M" }).then((s) => {
       if (!cancelled) {
         setUrl(full);
         setSvg(s);
@@ -57,7 +57,7 @@ export function QrInviteDialog({ open, onOpenChange, path, code, locked }: QrInv
           </DialogDescription>
         </DialogHeader>
         <div
-          className="mx-auto aspect-square w-full max-w-[240px] rounded-xl bg-white p-3 [&_svg]:h-full [&_svg]:w-full"
+          className="mx-auto aspect-square w-full max-w-[240px] rounded-xl bg-white p-0.5 [&_svg]:h-full [&_svg]:w-full"
           role="img"
           aria-label={`QR code for room ${code}`}
           // SVG string generated locally by the qrcode library from our own URL

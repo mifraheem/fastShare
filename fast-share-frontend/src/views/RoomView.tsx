@@ -894,6 +894,32 @@ export default function RoomView() {
     return items;
   }, [messages, roomFiles, unreadAfter, nowSec]);
 
+  /* ---------- Waiting for "am I a member?" ---------- */
+
+  // Neutral until the server answers: never draw the (empty) room first and then swap it for the
+  // Join screen. Same frame as that screen, so for a visitor it turns into "Join …?" in place.
+  if (roomLoading && !room) {
+    return (
+      <div className="flex min-h-dvh flex-col">
+        <header className="flex h-14 items-center justify-between border-b px-2 sm:px-4">
+          <Button variant="ghost" size="sm" onClick={() => router.push("/")}>
+            <ArrowLeft />
+            All rooms
+          </Button>
+          <ThemeToggle />
+        </header>
+        <main className="flex flex-1 items-center justify-center p-6">
+          <div className="w-full max-w-sm text-center" role="status">
+            <p className="truncate text-xl font-semibold tracking-tight">{urlName || "Opening room"}</p>
+            <p className="mt-4 font-mono text-lg tracking-[0.2em]">{roomCode}</p>
+            <Loader2 className="mx-auto mt-6 size-5 animate-spin text-muted-foreground" aria-hidden />
+            <span className="sr-only">Opening the room…</span>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   /* ---------- Not a member / missing room ---------- */
 
   if (roomError && !room) {
@@ -1031,13 +1057,9 @@ export default function RoomView() {
           </Button>
 
           <div className="min-w-0 flex-1">
-            {roomLoading && !room ? (
-              <Skeleton className="h-4 w-36" />
-            ) : (
-              <h1 className="truncate text-[15px] font-semibold leading-tight" title={roomName}>
-                {roomName}
-              </h1>
-            )}
+            <h1 className="truncate text-[15px] font-semibold leading-tight" title={roomName}>
+              {roomName}
+            </h1>
             <button
               onClick={handleCopyCode}
               className="inline-flex items-center gap-1 rounded font-mono text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -1501,7 +1523,7 @@ export default function RoomView() {
                   className="message-body max-h-[40vh] min-h-[24px] overflow-y-auto outline-none"
                 />
                 {composerEmpty && (
-                  <span className="pointer-events-none absolute inset-x-0 top-1.5 select-none truncate text-[15px] text-muted-foreground" aria-hidden>
+                  <span className="pointer-events-none absolute inset-x-0 top-1.5 select-none truncate text-[15px] text-muted-foreground [@media(pointer:coarse)]:text-base" aria-hidden>
                     {closed ? "This room has closed" : `Message ${roomName}`}
                   </span>
                 )}

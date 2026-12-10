@@ -105,6 +105,11 @@
     @apply text-[15px] leading-relaxed;
     overflow-wrap: anywhere;
   }
+  /* iOS Safari zooms the page into any field under 16px when it's tapped (and stays zoomed):
+     the composer and the edit box are 16px on touch screens. Sent messages keep 15px. */
+  @media (pointer: coarse) {
+    .message-body[contenteditable="true"] { font-size: 16px; }
+  }
   .message-body :where(p, div) { @apply my-0; }
   .message-body :where(ul) { @apply list-disc pl-5 my-1; }
   .message-body :where(ol) { @apply list-decimal pl-5 my-1; }
