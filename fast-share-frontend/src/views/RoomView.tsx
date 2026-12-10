@@ -128,7 +128,7 @@ export default function RoomView() {
   const [qrOpen, setQrOpen] = useState(false);
   const [previewFile, setPreviewFile] = useState<FileItem | null>(null);
   const [secretPrompt, setSecretPrompt] = useState<{ content: string; label: string } | null>(null);
-  const [summary, setSummary] = useState<{ loading: boolean; text?: string } | null>(null);
+  const [summary, setSummary] = useState<{ loading: boolean; text?: string; failed?: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [droppingFile, setDroppingFile] = useState(false);
   const [uploads, setUploads] = useState<UploadJob[]>([]);
@@ -728,9 +728,9 @@ export default function RoomView() {
       const res = await summarizeRoom(roomCode, unreadAfter);
       if (res.ok === false) throw new Error(res.error.message);
       setSummary({ loading: false, text: res.data.summary });
-    } catch (err) {
-      setSummary(null);
-      toast.error((err as Error).message || "Couldn't summarize");
+    } catch {
+      // AI is optional: no toast, just a quiet note on the button (rate limit, outage, no key)
+      setSummary({ loading: false, failed: true });
     }
   };
 
@@ -1327,10 +1327,12 @@ export default function RoomView() {
                               className="h-6 gap-1 rounded-full px-2.5 text-xs"
                               onClick={handleSummarize}
                               disabled={summary?.loading}
-                              title="Sends these messages to an AI model to summarize them"
+                              title={summary?.failed ? "Summaries aren't available right now. Tap to try again." : "Sends these messages to an AI model to summarize them"}
                             >
                               {summary?.loading ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3" />}
-                              {summary?.loading ? "Summarizing…" : "Summarize"}
+                              {summary?.loading ? "Summarizing…" : summary?.failed ? (
+                                <span className="text-muted-foreground">Not available now · retry</span>
+                              ) : "Summarize"}
                             </Button>
                           )}
                         </div>
