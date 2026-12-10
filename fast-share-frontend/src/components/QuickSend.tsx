@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useCreateRoom } from "@/hooks/useRooms";
 import { uploadFile } from "@/api/files.api";
+import { getRoomDetail } from "@/api/rooms.api";
+import { Avatar } from "@/components/Avatar";
 import { formatBytes, roomPath } from "@/lib/format";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -24,7 +26,7 @@ interface Room { code: string; name: string }
  * Low-end friendly: files upload one at a time (no bandwidth fight on slow links, and the bar
  * means something), progress renders at most once per frame, animations are CSS/SVG only.
  */
-export function QuickSend({ onStartChat }: { onStartChat: () => void }) {
+export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; incoming?: File[] | null }) {
   const router = useRouter();
   const createRoom = useCreateRoom();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -38,6 +40,7 @@ export function QuickSend({ onStartChat }: { onStartChat: () => void }) {
   const [progress, setProgress] = useState(0); // 0..1 over all bytes
 
   const busy = phase === "sending";
+  const joined = useJoined(room?.code);
 
   // Leaving mid-upload would cut the file off: ask first
   useEffect(() => {
@@ -100,6 +103,14 @@ export function QuickSend({ onStartChat }: { onStartChat: () => void }) {
     },
     [busy, createRoom]
   );
+
+  // Files from the phone's share sheet: start sharing them straight away
+  const sentIncoming = useRef<File[] | null>(null);
+  useEffect(() => {
+    if (!incoming || sentIncoming.current === incoming) return;
+    sentIncoming.current = incoming;
+    send(incoming);
+  }, [incoming, send]);
 
   // Paste a file anywhere on the page (screenshots straight from the clipboard)
   useEffect(() => {
@@ -255,6 +266,20 @@ export function QuickSend({ onStartChat }: { onStartChat: () => void }) {
             )}
           </div>
           {room && <ShareActions path={path} code={room.code} />}
+          {joined.length > 0 && (
+            <div key={joined.length} className="qs-pop flex items-center gap-2.5 rounded-lg border border-success/30 bg-success/[0.07] px-3 py-2 text-sm" role="status">
+              <span className="flex -space-x-2">
+                {joined.slice(-3).map((n, i) => (
+                  <Avatar key={i} name={n} className="size-6 text-[10px] ring-2 ring-card" />
+                ))}
+              </span>
+              <span className="min-w-0 flex-1 truncate">
+                <span className="font-medium">{joined.at(-1)}</span>
+                {joined.length === 1 ? " joined" : ` and ${joined.length - 1} other${joined.length > 2 ? "s" : ""} are in`}
+              </span>
+              <span className="qs-ping size-2 shrink-0 rounded-full bg-success" aria-hidden />
+            </div>
+          )}
         </>
       )}
 
@@ -371,4 +396,39 @@ function UploadArt({ dragging }: { dragging: boolean }) {
       </g>
     </svg>
   );
+}
+
+/**
+ * Names of people who joined my new room, live. Listens on the room's realtime channel for the
+ * server's "join" signal, then reads the member list (the signal carries no names by design).
+ * Supabase is imported only once a room exists, keeping it off the home page's first load.
+ */
+function useJoined(code: string | undefined) {
+  // Keyed by room, so sharing again starts from nobody without resetting state in the effect
+  const [state, setState] = useState<{ code?: string; names: string[] }>({ names: [] });
+  useEffect(() => {
+    if (!code) return;
+    let stop = () => {};
+    let cancelled = false;
+    const refresh = async () => {
+      const res = await getRoomDetail(code).catch(() => null);
+      if (!cancelled && res?.ok) setState({ code, names: res.data.members.filter((m) => !m.me).sort((a, b) => a.joined_at - b.joined_at).map((m) => m.name) });
+      return res?.ok ? res.data.realtime_key : undefined;
+    };
+    (async () => {
+      const key = await refresh();
+      const supabase = key && (await import("@/lib/supabase-browser")).getBrowserSupabase();
+      if (!supabase || cancelled) return;
+      const channel = supabase
+        .channel(`room:${key}`)
+        .on("broadcast", { event: "room" }, ({ payload }) => payload?.op === "join" && refresh())
+        .subscribe();
+      stop = () => void supabase.removeChannel(channel);
+    })();
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [code]);
+  return state.code === code ? state.names : [];
 }

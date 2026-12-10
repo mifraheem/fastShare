@@ -13,6 +13,12 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     ensureClientUUID();
+    // Share-sheet support (public/sw.js). Only Chromium has share targets; register once the page
+    // has loaded so it never competes with the first paint on a slow phone.
+    if (!("serviceWorker" in navigator) || !("userAgentData" in navigator)) return;
+    const register = () => navigator.serviceWorker.register("/sw.js").catch(() => {});
+    if (document.readyState === "complete") register();
+    else window.addEventListener("load", register, { once: true });
   }, []);
 
   return (

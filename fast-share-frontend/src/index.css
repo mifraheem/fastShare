@@ -203,6 +203,8 @@
   @keyframes qs-pop { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
   .qs-char { animation: qs-char 0.35s cubic-bezier(0.2, 0, 0, 1) both; }
   @keyframes qs-char { from { opacity: 0; transform: translateY(8px); } }
+  .qs-ping { box-shadow: 0 0 0 0 hsl(var(--success) / 0.5); animation: qs-ping 1.6s ease-out infinite; }
+  @keyframes qs-ping { to { box-shadow: 0 0 0 6px hsl(var(--success) / 0); } }
   .qs-orbit { transform-box: fill-box; transform-origin: center; animation: qs-orbit 1.1s linear infinite; }
   @keyframes qs-orbit { to { transform: rotate(360deg); } }
   .qs-check { stroke-dasharray: 26; stroke-dashoffset: 26; animation: qs-check 0.4s 0.15s ease-out forwards; }
@@ -211,7 +213,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hiw-char, .hiw-button, .hiw-fly, .hiw-arrive, .hiw-path, .hiw-drain, .hiw-vanish, .hiw-done, .logo-drain, .empty-door,
-  .qs-arrow, .qs-pop, .qs-char, .qs-orbit {
+  .qs-arrow, .qs-pop, .qs-char, .qs-orbit, .qs-ping {
     animation: none !important;
   }
   .hiw-char, .hiw-arrive { opacity: 1; }

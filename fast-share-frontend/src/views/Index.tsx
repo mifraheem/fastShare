@@ -73,6 +73,25 @@ export default function Index() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Files shared from the phone's share sheet (public/sw.js left them in Cache Storage)
+  const [incoming, setIncoming] = useState<File[] | null>(null);
+  useEffect(() => {
+    if (!new URLSearchParams(location.search).has("shared") || !("caches" in window)) return;
+    history.replaceState(null, "", "/"); // a refresh mustn't share them twice
+    (async () => {
+      const box = await caches.open("share-target");
+      const files = await Promise.all(
+        (await box.keys()).map(async (req) => {
+          const res = (await box.match(req))!;
+          const name = decodeURIComponent(res.headers.get("x-name") || "shared-file");
+          return new File([await res.blob()], name, { type: res.headers.get("content-type") || "" });
+        })
+      );
+      await caches.delete("share-target");
+      if (files.length) setIncoming(files);
+    })().catch(() => toast.error("Couldn't open the shared files. Try choosing them here instead."));
+  }, []);
+
   // Safety net: a dialog closed by navigating away can leave <body> unclickable
   useEffect(() => {
     if (!document.querySelector("[role=dialog],[role=alertdialog]")) document.body.style.pointerEvents = "";
@@ -164,7 +183,7 @@ export default function Index() {
           </div>
 
           <div className="order-3 min-w-0 rounded-xl border bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.04)] sm:p-6">
-            <QuickSend onStartChat={() => setIsCreateOpen(true)} />
+            <QuickSend onStartChat={() => setIsCreateOpen(true)} incoming={incoming} />
 
             <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground">
               <span className="h-px flex-1 bg-border" />

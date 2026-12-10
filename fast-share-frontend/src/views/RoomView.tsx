@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { format, isToday, isYesterday } from "date-fns";
-import { ArrowLeft, Copy, Check, ArrowUp, ChevronDown, ArrowDown, Trash2, Plus, Lock, LockOpen, QrCode, FolderDown, Sparkles, Loader2, Paperclip, UserPlus, Link2, WifiOff, Upload, Reply, X, Flame, Bell, BellOff, ShieldCheck, KeyRound, Hourglass } from "lucide-react";
+import { ArrowLeft, Copy, Check, ArrowUp, ChevronDown, ArrowDown, Trash2, Plus, Lock, LockOpen, QrCode, FolderDown, Sparkles, Loader2, Paperclip, ClipboardPaste, UserPlus, Link2, WifiOff, Upload, Reply, X, Flame, Bell, BellOff, ShieldCheck, KeyRound, Hourglass } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -73,6 +73,17 @@ const namePasted = (f: File) =>
     : f;
 
 const MAX_UPLOAD = 50 * 1024 * 1024;
+
+/**
+ * Inline image in the chat: only small images (a thumbnail costs the full file, so keep slow
+ * connections fast), never one-time files (the server refuses those anyway), never encrypted
+ * rooms (the bytes would need decrypting first).
+ */
+const THUMB_MAX = 2 * 1024 * 1024;
+const thumbFor = (f: FileItem, encrypted: boolean) =>
+  !encrypted && !f.once && f.size <= THUMB_MAX && /\.(png|jpe?g|gif|webp|avif)$/i.test(f.filename)
+    ? `/api/files/${f.id}/download?thumb=1`
+    : undefined;
 
 // Browser online/offline, as a store (no effect + setState)
 const subscribeOnline = (cb: () => void) => {
@@ -551,6 +562,40 @@ export default function RoomView() {
       e.preventDefault();
       document.execCommand("insertHTML", false, sanitizeMessageHtml(html));
       handleComposerInput();
+    }
+  };
+
+  /**
+   * One-tap paste for phones (desktop has Ctrl+V). Copied image -> uploaded like any file;
+   * text -> into the composer. clipboard.read() asks permission or shows the system "Paste" chip.
+   */
+  const pasteFromClipboard = async () => {
+    const el = composerRef.current;
+    const insert = (text: string) => {
+      if (!el || !text) return;
+      caretToEnd(el);
+      document.execCommand("insertText", false, text); // fires input, so drafts/typing update as usual
+    };
+    try {
+      if (navigator.clipboard.read) {
+        const files: File[] = [];
+        let text = "";
+        for (const item of await navigator.clipboard.read()) {
+          const img = item.types.find((t) => t.startsWith("image/"));
+          if (img) files.push(new File([await item.getType(img)], `pasted-${Date.now()}.${img.split("/")[1]}`, { type: img }));
+          else if (item.types.includes("text/plain")) text += await (await item.getType("text/plain")).text();
+        }
+        if (files.length && uploadsBlocked) toast.error("Only the room's owners can upload here");
+        else if (files.length) enqueueUploads(files, false);
+        if (text) insert(text);
+        if (!files.length && !text) toast("Your clipboard is empty");
+      } else {
+        const text = await navigator.clipboard.readText();
+        if (text) insert(text);
+        else toast("Your clipboard is empty");
+      }
+    } catch {
+      toast("Couldn't read the clipboard", { description: "Long-press the message box and choose Paste." });
     }
   };
 
@@ -1286,6 +1331,7 @@ export default function RoomView() {
                         grouped={item.grouped}
                         onOpen={setPreviewFile}
                         onDownload={downloadFile}
+                        thumb={thumbFor(item.file, !!room?.encrypted)}
                       />
                     ) : item.kind === "separator" ? (
                       <div key={item.key} className="my-5 flex items-center gap-3 text-xs text-muted-foreground first:mt-0">
@@ -1422,6 +1468,18 @@ export default function RoomView() {
                 title="Attach files (or paste / drop them here)"
               >
                 <Paperclip />
+              </Button>
+              {/* Touch screens only: on desktop Ctrl+V already does this */}
+              <Button
+                variant="ghost"
+                size="icon"
+                className="-ml-1.5 hidden size-9 shrink-0 rounded-xl text-muted-foreground [@media(pointer:coarse)]:inline-flex"
+                onClick={pasteFromClipboard}
+                disabled={closed || !room}
+                aria-label="Paste from clipboard"
+                title="Paste from clipboard"
+              >
+                <ClipboardPaste />
               </Button>
               <div className="relative min-w-0 flex-1 py-1.5">
                 <div

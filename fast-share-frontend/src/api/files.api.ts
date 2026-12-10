@@ -91,11 +91,35 @@ export async function uploadFile(
   );
   if (!signed.ok) return signed as ApiError;
 
-  // XHR rather than fetch: fetch can't report upload progress
-  await new Promise<void>((resolve, reject) => {
+  // A dropped connection (common on phones) retries by itself: wait to be back online, back off,
+  // try again. ponytail: restarts the file from 0; true resume needs Supabase TUS uploads, which
+  // need a user JWT + storage RLS rather than our one-off signed URLs. Fine under the 50 MB cap.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await putWithProgress(signed.data.upload_url, body, key ? "application/octet-stream" : file.type || "application/octet-stream", onProgress);
+      break;
+    } catch (err) {
+      // The earlier try finished but its reply was lost: the file is already there
+      if (attempt > 1 && ((err as { status?: number }).status === 409 || /duplicate|already exists/i.test((err as Error).message))) break;
+      if (!(err as { network?: boolean }).network || attempt >= 4) throw err;
+      onProgress?.(0);
+      if (!navigator.onLine) await new Promise((r) => window.addEventListener("online", r, { once: true }));
+      await new Promise((r) => setTimeout(r, 1000 * 2 ** (attempt - 1))); // 1 s, 2 s, 4 s
+    }
+  }
+
+  return api<ApiResponse<UploadFileResponse>>(`/rooms/${roomCode}/files`, {
+    method: "POST",
+    body: { key: signed.data.key, filename, once },
+  });
+}
+
+/** PUT to a signed storage URL. XHR rather than fetch: fetch can't report upload progress. */
+function putWithProgress(url: string, body: Blob, type: string, onProgress?: (fraction: number) => void) {
+  return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", signed.data.upload_url);
-    xhr.setRequestHeader("Content-Type", key ? "application/octet-stream" : file.type || "application/octet-stream");
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", type);
     xhr.setRequestHeader("x-upsert", "false");
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
     xhr.onload = () => {
@@ -106,15 +130,13 @@ export async function uploadFile(
       } catch {
         // not JSON
       }
-      reject(new Error(message));
+      reject(Object.assign(new Error(message), { status: xhr.status })); // the server said no: retrying won't help
     };
-    xhr.onerror = () => reject(new Error("Network error while uploading. Check your connection."));
+    // Connection dropped or timed out: worth retrying
+    const network = () => reject(Object.assign(new Error("Network error while uploading. Check your connection."), { network: true }));
+    xhr.onerror = network;
+    xhr.ontimeout = network;
     xhr.send(body);
-  });
-
-  return api<ApiResponse<UploadFileResponse>>(`/rooms/${roomCode}/files`, {
-    method: "POST",
-    body: { key: signed.data.key, filename, once },
   });
 }
 
