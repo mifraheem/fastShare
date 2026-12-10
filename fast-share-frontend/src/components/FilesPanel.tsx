@@ -24,7 +24,7 @@ import { formatBytes, splitFilename } from "@/lib/format";
 import { previewKind } from "@/components/FilePreviewDialog";
 import { cn } from "@/lib/utils";
 
-function iconFor(name: string) {
+export function iconFor(name: string) {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   if (["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "heic"].includes(ext)) return FileImage;
   if (["mp4", "webm", "mov", "mkv"].includes(ext)) return FileVideo;

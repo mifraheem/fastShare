@@ -13,9 +13,10 @@ export const GET = handle<Params>(async (req, { code }) => {
   const room = await requireMembership(code.trim(), client.id);
 
   const rows = await sql`
-    select id, filename, size, downloaded, created_at, once, uploader_client_id
-    from files where room_id = ${room.id} and consumed_at is null
-    order by id desc`;
+    select f.id, f.filename, f.size, f.downloaded, f.created_at, f.once, f.uploader_client_id, c.name as uploader_name
+    from files f left join clients c on c.id = f.uploader_client_id
+    where f.room_id = ${room.id} and f.consumed_at is null
+    order by f.id desc`;
 
   const files = rows.map((f) => ({
     id: f.id,
@@ -25,6 +26,9 @@ export const GET = handle<Params>(async (req, { code }) => {
     created_at: f.created_at,
     once: f.once,
     mine: f.uploader_client_id === client.id,
+    // Lets the chat place files in the conversation and group them with the sender's messages
+    uploader_id: f.uploader_client_id,
+    uploader_name: f.uploader_name || "Member",
     url: `/api/files/${f.id}/download`,
   }));
   return ok(200, { files });

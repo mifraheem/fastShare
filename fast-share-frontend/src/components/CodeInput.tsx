@@ -48,9 +48,10 @@ export function CodeInput({ value, onChange, invalid, id, autoFocus, onPasteText
         maxLength={LENGTH}
         autoComplete="off"
         autoCapitalize="characters"
+        enterKeyHint="go"
         spellCheck={false}
         aria-invalid={invalid || undefined}
-        className="absolute inset-0 z-10 w-full cursor-text opacity-0"
+        className="absolute inset-0 z-10 w-full cursor-text text-base opacity-0"
       />
       <div className="grid grid-cols-6 gap-1.5 sm:gap-2" aria-hidden>
         {Array.from({ length: LENGTH }, (_, i) => {

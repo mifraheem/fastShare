@@ -84,28 +84,30 @@ function CloseArt() {
 }
 
 const STEPS = [
-  { Art: CreateArt, title: "Create a room", body: "You get a 6-character code. No account, no email." },
-  { Art: ShareArt, title: "Share anything", body: "Chat, paste screenshots, drop files up to 50 MB. Everyone sees it live." },
+  { Art: CreateArt, title: "Drop your files", body: "You get a 6-character code right away. No account, no email." },
+  { Art: ShareArt, title: "They enter the code", body: "On any phone or laptop. Files, chat and screenshots arrive live." },
   { Art: CloseArt, title: "It closes itself", body: "When time runs out, every message and file is deleted for good." },
 ];
 
 export function HowItWorks() {
   return (
-    <section className="border-t pt-10" aria-labelledby="how-it-works">
+    <section className="border-t pt-10 [contain-intrinsic-size:auto_420px] [content-visibility:auto]" aria-labelledby="how-it-works">
       <h2 id="how-it-works" className="text-lg font-semibold tracking-tight">
         How it works
       </h2>
-      <ol className="mt-5 grid gap-4 sm:grid-cols-3">
+      <ol className="mt-5 grid gap-3 sm:grid-cols-3 sm:gap-4">
         {STEPS.map(({ Art, title, body }, i) => (
-          <li key={title} className="rounded-xl border bg-card p-4">
-            <div className="aspect-[5/3] overflow-hidden rounded-lg bg-background/60 text-foreground">
+          <li key={title} className="flex items-center gap-4 rounded-xl border bg-card p-3 sm:block sm:p-4">
+            <div className="aspect-[5/3] w-28 shrink-0 overflow-hidden rounded-lg bg-background/60 text-foreground sm:w-auto">
               <Art />
             </div>
-            <p className="mt-4 text-sm font-medium">
+            <div className="min-w-0">
+            <p className="text-sm font-medium sm:mt-4">
               <span className="mr-2 font-mono text-xs text-muted-foreground">{i + 1}</span>
               {title}
             </p>
             <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{body}</p>
+            </div>
           </li>
         ))}
       </ol>

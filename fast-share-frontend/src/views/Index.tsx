@@ -12,6 +12,7 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { DisplayNameBadge } from "@/components/DisplayNameBadge";
 import { CreateRoomModal } from "@/components/CreateRoomModal";
 import { CodeInput } from "@/components/CodeInput";
+import { QuickSend } from "@/components/QuickSend";
 import { TextBlurReveal } from "@/components/wensity/text-blur-reveal";
 import { TextShimmer } from "@/components/wensity/text-shimmer";
 import { useCreateRoom, useJoinRoom, useJoinedRooms } from "@/hooks/useRooms";
@@ -53,6 +54,23 @@ export default function Index() {
   useEffect(() => {
     const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 30_000);
     return () => clearInterval(t);
+  }, []);
+
+  // Desktop: the code boxes are ready to type into, and typing anywhere on the page goes there
+  // (same as the room's composer). Phones: no auto-focus, the keyboard would cover the page.
+  useEffect(() => {
+    if (!matchMedia("(hover: hover) and (pointer: fine)").matches) return;
+    const field = () => document.getElementById("room-code") as HTMLInputElement | null;
+    field()?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (!/^[a-z0-9]$/i.test(e.key) || e.metaKey || e.ctrlKey || e.altKey) return;
+      const a = document.activeElement as HTMLElement | null;
+      if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable)) return;
+      if (document.querySelector("[role=dialog],[role=alertdialog],[role=menu]")) return;
+      field()?.focus({ preventScroll: true }); // the key lands in the field: focus moves before it's typed
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   // Safety net: a dialog closed by navigating away can leave <body> unclickable
@@ -111,22 +129,23 @@ export default function Index() {
 
       <main className="mx-auto max-w-5xl px-4 pb-20 sm:px-6">
         {/* Hero: what this is + the two ways in */}
-        <section className="grid gap-10 border-b pb-14 pt-10 sm:pt-16 md:grid-cols-[1.15fr_1fr] md:items-center md:gap-16">
-          <div>
+        <section className="grid grid-cols-1 gap-6 border-b pb-10 pt-6 sm:gap-10 sm:pb-14 sm:pt-16 md:grid-cols-[1.15fr_1fr] md:items-center md:gap-16">
+          {/* Phones: this wrapper dissolves so the card can sit right under the headline */}
+          <div className="contents md:block">
             {/* The page's one orchestrated moment: the promise settles into place */}
             <TextBlurReveal
               as="h1"
-              text="Private rooms that close themselves."
+              text="Drop a file. Share the code."
               startOnView={false}
               delay={70}
               stepDuration={0.3}
-              className="text-[2.5rem] font-semibold leading-[1.05] tracking-[-0.03em] sm:text-[3.5rem]"
+              className="order-1 text-[2.25rem] font-semibold leading-[1.05] tracking-[-0.03em] sm:text-[3.5rem]"
             />
-            <p className="mt-5 max-w-[46ch] text-[17px] leading-relaxed text-muted-foreground">
-              Chat and share files with anyone who has the code. A room closes after 50 minutes
-              unless its owner adds time, and everything inside is deleted.
+            <p className="order-2 -mt-3 max-w-[46ch] text-[15px] leading-relaxed text-muted-foreground sm:mt-5 sm:text-[17px]">
+              No sign-up. Drop files or start a chat, then share a six-character code. Rooms close
+              after 50 minutes unless you add time, and everything inside is deleted.
             </p>
-            <ul className="mt-6 grid max-w-[46ch] grid-cols-2 gap-x-6 gap-y-2.5 text-sm text-muted-foreground">
+            <ul className="order-4 grid max-w-[46ch] grid-cols-2 gap-x-6 gap-y-2.5 text-sm text-muted-foreground md:mt-6">
               {[
                 [UserX, "No sign-up"],
                 [Clock, "Deletes itself"],
@@ -144,11 +163,19 @@ export default function Index() {
             </ul>
           </div>
 
-          <div className="rounded-xl border bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.04)] sm:p-6">
+          <div className="order-3 min-w-0 rounded-xl border bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.04)] sm:p-6">
+            <QuickSend onStartChat={() => setIsCreateOpen(true)} />
+
+            <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />
+              or receive
+              <span className="h-px flex-1 bg-border" />
+            </div>
+
             <form onSubmit={handleJoin} className="space-y-3">
               <label htmlFor="room-code" className="flex items-baseline justify-between text-sm font-medium">
-                Join with a code
-                <span className="text-xs font-normal text-muted-foreground">or paste an invite link</span>
+                Enter a code
+                <span className="text-xs font-normal text-muted-foreground">or paste a link</span>
               </label>
               <CodeInput
                 id="room-code"
@@ -167,7 +194,6 @@ export default function Index() {
                   const c = extractRoomCode(text);
                   if (k && c.length === 6) saveRoomKey(c, k);
                 }}
-                autoFocus
                 invalid={!!joinError}
               />
               {pinNeeded && (
@@ -205,20 +231,11 @@ export default function Index() {
                     shimmerColor="hsl(var(--primary-foreground))"
                   />
                 ) : (
-                  "Join room"
+                  "Open"
                 )}
               </Button>
             </form>
 
-            <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground">
-              <span className="h-px flex-1 bg-border" />
-              or
-              <span className="h-px flex-1 bg-border" />
-            </div>
-
-            <Button variant="outline" className="h-11 w-full" onClick={() => setIsCreateOpen(true)}>
-              Create a room
-            </Button>
           </div>
         </section>
 

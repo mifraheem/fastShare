@@ -17,6 +17,8 @@ export interface FileItem {
   once?: boolean;
   /** I uploaded it */
   mine?: boolean;
+  uploader_id?: number;
+  uploader_name?: string;
   url?: string; // /api/files/:id/download (opens inline)
 }
 

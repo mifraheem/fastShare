@@ -28,7 +28,8 @@ import {
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { DisplayNameBadge } from "@/components/DisplayNameBadge";
 import { ChatMessage } from "@/components/ChatMessage";
-import { FilesPanel, type UploadJob } from "@/components/FilesPanel";
+import { FilesPanel, FileName, type UploadJob } from "@/components/FilesPanel";
+import { ChatFile } from "@/components/ChatFile";
 import { PeoplePanel } from "@/components/PeoplePanel";
 import { NotesPanel } from "@/components/NotesPanel";
 import { Input } from "@/components/ui/input";
@@ -334,8 +335,9 @@ export default function RoomView() {
     markSeen();
   }, [markSeen]);
 
+  const timelineCount = messages.length + (filesData?.files.length ?? 0) + uploads.length;
   useEffect(() => {
-    const count = messages.length;
+    const count = timelineCount;
     const prev = prevMsgCountRef.current;
     prevMsgCountRef.current = count;
     if (count === 0) return;
@@ -344,7 +346,7 @@ export default function RoomView() {
       if (unreadRef.current) unreadRef.current.scrollIntoView({ block: "center" });
       else scrollToBottom("auto");
     } else if (count > prev && atBottomRef.current) scrollToBottom("smooth");
-  }, [messages.length, scrollToBottom]);
+  }, [timelineCount, scrollToBottom]);
 
   // Returning to the chat tab on mobile: land on the latest message
   useEffect(() => {
@@ -579,6 +581,10 @@ export default function RoomView() {
     const burn = burnNext;
     setReplyTo(null);
     setBurnNext(false);
+    // Sent with the button: hand the keyboard back to the composer (desktop; phones keep their state)
+    if (composerRef.current && document.activeElement !== composerRef.current && matchMedia("(hover: hover)").matches) {
+      composerRef.current.focus();
+    }
     sendMessageMutation.mutate({ content, ttl, replyTo: reply?.id, burn }, {
       onError: (err) => {
         toast.error(`Message not sent: ${err.message}`);
@@ -614,14 +620,24 @@ export default function RoomView() {
       }
       const id = ++uploadIdRef.current;
       setUploads((u) => [...u, { id, name: file.name, progress: 0 }]);
+      let frame = 0;
+      let latest = 0;
       uploadQueueRef.current = uploadQueueRef.current.then(async () => {
         try {
           await uploadFileMutation.mutateAsync({
             file,
             once,
-            onProgress: (progress) => setUploads((u) => u.map((j) => (j.id === id ? { ...j, progress } : j))),
+            // XHR fires progress far more often than the screen redraws; re-rendering the room each
+            // time stutters cheap phones. Paint at most once per frame.
+            onProgress: (progress) => {
+              latest = progress;
+              frame ||= requestAnimationFrame(() => {
+                frame = 0;
+                setUploads((u) => u.map((j) => (j.id === id ? { ...j, progress: latest } : j)));
+              });
+            },
           });
-          toast.success(`Uploaded ${file.name}`, { description: panel === "chat" ? "It's in Files." : undefined });
+          // No success toast: the file now shows up in the chat and in Files
         } catch (err) {
           toast.error(`${file.name} didn't upload`, {
             description: (err as Error).message || "Try again.",
@@ -629,6 +645,7 @@ export default function RoomView() {
             action: { label: "Retry", onClick: () => enqueueUploads([file], once) },
           });
         } finally {
+          cancelAnimationFrame(frame);
           setUploads((u) => u.filter((j) => j.id !== id));
         }
       });
@@ -788,30 +805,49 @@ export default function RoomView() {
   type ChatItem =
     | { kind: "separator"; key: string; label: string }
     | { kind: "unread"; key: string; count: number }
-    | { kind: "message"; key: string; msg: (typeof messages)[number]; grouped: boolean };
+    | { kind: "message"; key: string; msg: (typeof messages)[number]; grouped: boolean }
+    | { kind: "file"; key: string; file: FileItem; grouped: boolean };
 
+  const roomFiles = filesData?.files;
   const chatItems = useMemo<ChatItem[]>(() => {
     const items: ChatItem[] = [];
-    let prev: (typeof messages)[number] | null = null;
+    // Files come newest-first; walk them oldest-first alongside the (already ascending) messages
+    const files = roomFiles ? [...roomFiles].reverse() : [];
+    let fi = 0;
+    let prev: { created_at: number; sender: number | undefined } | null = null;
+    const place = (at: number, sender: number | undefined) => {
+      const date = new Date(at * 1000);
+      const newDay = !prev || new Date(prev.created_at * 1000).toDateString() !== date.toDateString();
+      if (newDay) items.push({ kind: "separator", key: `sep-${items.length}`, label: dayLabel(date) });
+      const last = items.at(-1)?.kind;
+      const grouped = !newDay && (last === "message" || last === "file") && !!prev && prev.sender === sender && at - prev.created_at < 300;
+      prev = { created_at: at, sender };
+      return grouped;
+    };
+    const flushFiles = (upTo: number) => {
+      for (; fi < files.length && files[fi].created_at <= upTo; fi++) {
+        const f = files[fi];
+        items.push({ kind: "file", key: `file-${f.id}`, file: f, grouped: place(f.created_at, f.uploader_id) });
+      }
+    };
     const isUnread = (m: (typeof messages)[number]) =>
       unreadAfter != null && !m.mine && !m.pending && m.created_at > unreadAfter;
     const unreadCount = messages.filter(isUnread).length;
     let unreadPlaced = false;
     for (const msg of messages) {
       if (msg.expires_at && msg.expires_at <= nowSec) continue;
+      // Files shared before this message go first (same second counts as before; a message
+      // still sending is the newest thing there is)
+      flushFiles(msg.pending ? Infinity : msg.created_at);
       if (!unreadPlaced && isUnread(msg)) {
         unreadPlaced = true;
         items.push({ kind: "unread", key: "unread", count: unreadCount });
       }
-      const date = new Date(msg.created_at * 1000);
-      const newDay = !prev || new Date(prev.created_at * 1000).toDateString() !== date.toDateString();
-      if (newDay) items.push({ kind: "separator", key: `sep-${msg.id}`, label: dayLabel(date) });
-      const grouped = !newDay && items.at(-1)?.kind === "message" && !!prev && prev.sender_client_id === msg.sender_client_id && msg.created_at - prev.created_at < 300;
-      items.push({ kind: "message", key: String(msg.id), msg, grouped });
-      prev = msg;
+      items.push({ kind: "message", key: String(msg.id), msg, grouped: place(msg.created_at, msg.sender_client_id) });
     }
+    flushFiles(Infinity);
     return items;
-  }, [messages, unreadAfter, nowSec]);
+  }, [messages, roomFiles, unreadAfter, nowSec]);
 
   /* ---------- Not a member / missing room ---------- */
 
@@ -1179,7 +1215,7 @@ export default function RoomView() {
                     </div>
                   ))}
                 </div>
-              ) : messages.length === 0 && !closed && room ? (
+              ) : chatItems.length === 0 && uploads.length === 0 && !closed && room ? (
                 <div className="m-auto flex max-w-sm flex-col items-center py-10 text-center">
                   <p className="font-medium">No messages yet</p>
                   <p className="mt-1 text-sm text-muted-foreground">
@@ -1241,6 +1277,16 @@ export default function RoomView() {
                           </div>
                         )}
                       </div>
+                    ) : item.kind === "file" ? (
+                      <ChatFile
+                        key={item.key}
+                        file={item.file}
+                        sender={item.file.mine ? displayName : item.file.uploader_name || "Member"}
+                        isOwn={!!item.file.mine}
+                        grouped={item.grouped}
+                        onOpen={setPreviewFile}
+                        onDownload={downloadFile}
+                      />
                     ) : item.kind === "separator" ? (
                       <div key={item.key} className="my-5 flex items-center gap-3 text-xs text-muted-foreground first:mt-0">
                         <span className="h-px flex-1 bg-border" />
@@ -1287,6 +1333,16 @@ export default function RoomView() {
                       />
                     )
                   )}
+                  {/* My uploads still in flight, at the bottom like a message that's sending */}
+                  {uploads.map((u, i) => (
+                    <ChatFile
+                      key={`up-${u.id}`}
+                      file={{ filename: u.name, progress: u.progress }}
+                      sender={displayName}
+                      isOwn
+                      grouped={i > 0}
+                    />
+                  ))}
                 </div>
               )}
               <div ref={messagesEndRef} />
@@ -1310,11 +1366,14 @@ export default function RoomView() {
             {/* Fixed-height slot so the layout never jumps when someone starts typing */}
             <div className="mx-auto flex h-6 max-w-3xl items-center px-1" aria-live="polite">
               {uploads.length > 0 ? (
-                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Loader2 className="size-3 animate-spin" />
-                  Uploading {uploads[0].name}
-                  {uploadPct ? ` · ${uploadPct}%` : ""}
-                  {uploads.length > 1 ? ` (+${uploads.length - 1} more)` : ""}
+                <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                  <Loader2 className="size-3 shrink-0 animate-spin" />
+                  <span className="shrink-0">Uploading</span>
+                  <FileName name={uploads[0].name} />
+                  <span className="shrink-0 whitespace-pre">
+                    {uploadPct ? ` · ${uploadPct}%` : ""}
+                    {uploads.length > 1 ? ` (+${uploads.length - 1} more)` : ""}
+                  </span>
                 </span>
               ) : replyTo ? (
                 <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
