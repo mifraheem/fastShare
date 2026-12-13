@@ -8,8 +8,8 @@
  * each browser its address; the bytes still go device to device. Without TURN there's no relay, so
  * when no direct path exists it fails fast (the UI then offers a normal upload).
  *
- * ponytail: the receiver holds the whole file in memory before saving; fine up to ~1-2 GB,
- * stream to disk (File System Access API) if people start sending bigger files.
+ * The receiver either streams to a file on disk (accept with a sink, desktop Chrome/Edge) or holds
+ * the file in memory and saves it at the end (everything else; fine up to ~1-2 GB).
  */
 
 type Send = (to: number, data: Record<string, unknown>) => boolean;
@@ -22,19 +22,35 @@ export interface IncomingOffer {
   size: number;
 }
 
+/** Where the receiver writes chunks as they arrive (a FileSystemWritableFileStream). */
+export interface Sink {
+  write(data: ArrayBuffer): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+}
+
 interface Callbacks {
   onIncoming: (offer: IncomingOffer) => void;
-  /** 0..1, for either direction */
-  onProgress: (id: string, fraction: number) => void;
-  onReceived: (id: string, file: File) => void;
+  /** The direct connection is open and bytes are starting to flow */
+  onOpen: (id: string) => void;
+  /** Bytes the other side has (sender: handed to the network; receiver: arrived) */
+  onProgress: (id: string, bytes: number) => void;
+  /** file is null when it was streamed straight to disk */
+  onReceived: (id: string, file: File | null) => void;
   onSent: (id: string) => void;
   onFail: (id: string, reason: string) => void;
 }
 
-const CHUNK = 64 * 1024;
-const HIGH_WATER = 4 * 1024 * 1024;
+/** Messages up to 256 KB where both browsers allow it (Chrome), else whatever the peer advertises */
+const MAX_CHUNK = 256 * 1024;
+/** Read the file in big blocks (one disk read per 4 MB) and prefetch the next while sending */
+const BLOCK = 4 * 1024 * 1024;
+/** Keep up to 8 MB queued so the link never idles; Chrome closes the channel past 16 MB */
+const HIGH_WATER = 8 * 1024 * 1024;
+const LOW_WATER = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 15_000;
 const ACCEPT_TIMEOUT_MS = 60_000;
+const CONFIRM_TIMEOUT_MS = 30_000;
 const STUN = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
 
 interface Session {
@@ -45,8 +61,11 @@ interface Session {
   name: string;
   size: number;
   pc?: RTCPeerConnection;
+  dc?: RTCDataChannel;
   pendingIce: RTCIceCandidateInit[];
   received: ArrayBuffer[];
+  sink?: Sink;
+  writes: Promise<void>;
   bytes: number;
   timer?: ReturnType<typeof setTimeout>;
   done?: boolean;
@@ -68,11 +87,16 @@ export class DirectSend {
     private nameCodec?: () => Promise<{ encode: (n: string) => Promise<string>; decode: (n: string) => Promise<string> } | null>
   ) {}
 
+  private session(id: string, peer: number, role: Session["role"], name: string, size: number, file?: File): Session {
+    const s: Session = { id, peer, role, file, name, size, pendingIce: [], received: [], writes: Promise.resolve(), bytes: 0 };
+    this.sessions.set(id, s);
+    return s;
+  }
+
   /** Offer a file to a member; they get an Accept / Decline prompt. Returns the transfer id. */
   offer(to: number, file: File): string {
     const id = crypto.randomUUID();
-    const s: Session = { id, peer: to, role: "send", file, name: file.name, size: file.size, pendingIce: [], received: [], bytes: 0 };
-    this.sessions.set(id, s);
+    const s = this.session(id, to, "send", file.name, file.size, file);
     void (async () => {
       const codec = await this.nameCodec?.();
       const name = codec ? await codec.encode(file.name) : file.name;
@@ -84,9 +108,11 @@ export class DirectSend {
     return id;
   }
 
-  accept(id: string) {
+  /** sink: stream to disk instead of memory (pass one from showSaveFilePicker) */
+  accept(id: string, sink?: Sink) {
     const s = this.sessions.get(id);
     if (!s) return;
+    s.sink = sink;
     this.makePeer(s);
     this.send(s.peer, { t: "accept", id });
     this.armConnectTimeout(s);
@@ -99,6 +125,7 @@ export class DirectSend {
     this.cleanup(s);
   }
 
+  /** Either side, at any point */
   cancel(id: string) {
     const s = this.sessions.get(id);
     if (!s) return;
@@ -117,7 +144,7 @@ export class DirectSend {
         const codec = await this.nameCodec?.();
         const raw = String(sig.name ?? "file");
         const name = (codec ? await codec.decode(raw) : raw).replace(/[\\/]/g, "_").slice(0, 200) || "file";
-        this.sessions.set(id, { id, peer: sig.from, role: "receive", name, size, pendingIce: [], received: [], bytes: 0 });
+        this.session(id, sig.from, "receive", name, size);
         this.cb.onIncoming({ id, from: sig.from, fromName: String(sig.fromName ?? "Someone").slice(0, 30), name, size });
         return;
       }
@@ -133,10 +160,13 @@ export class DirectSend {
         return;
       }
       case "decline":
-        if (s && s.peer === sig.from) this.fail(s, "They declined");
+        if (s && s.peer === sig.from) this.fail(s, "They declined", false);
         return;
       case "cancel":
-        if (s && s.peer === sig.from) this.fail(s, "The transfer was cancelled");
+        if (s && s.peer === sig.from) {
+          const why = typeof sig.why === "string" ? sig.why.slice(0, 140) : "";
+          this.fail(s, why ? `Stopped on their side: ${why}` : "They cancelled the transfer", false);
+        }
         return;
       case "sdp": {
         if (!s?.pc || s.peer !== sig.from) return;
@@ -169,13 +199,22 @@ export class DirectSend {
     if (s.role === "receive") {
       pc.ondatachannel = (e) => {
         const dc = e.channel;
+        s.dc = dc;
         dc.binaryType = "arraybuffer";
-        dc.onopen = () => clearTimeout(s.timer);
+        dc.onopen = () => {
+          clearTimeout(s.timer);
+          this.cb.onOpen(s.id);
+        };
         dc.onmessage = (m) => {
-          if (typeof m.data === "string") return m.data === "done" ? this.finishReceive(s) : undefined;
-          s.received.push(m.data as ArrayBuffer);
-          s.bytes += (m.data as ArrayBuffer).byteLength;
-          this.cb.onProgress(s.id, s.size ? s.bytes / s.size : 0);
+          if (typeof m.data === "string") return m.data === "done" ? void this.finishReceive(s) : undefined;
+          const buf = m.data as ArrayBuffer;
+          if (s.sink) {
+            const sink = s.sink;
+            s.writes = s.writes.then(() => sink.write(buf));
+            s.writes.catch(() => this.fail(s, "Couldn't write the file to disk"));
+          } else s.received.push(buf);
+          s.bytes += buf.byteLength;
+          this.cb.onProgress(s.id, s.bytes);
         };
       };
     }
@@ -185,56 +224,92 @@ export class DirectSend {
   private armConnectTimeout(s: Session) {
     clearTimeout(s.timer);
     s.timer = setTimeout(
-      () => this.fail(s, "Couldn't connect directly. Direct send only works when both devices are on the same network."),
+      () => this.fail(s, "Couldn't connect directly. Direct send only works when both devices can reach each other, usually the same Wi-Fi."),
       CONNECT_TIMEOUT_MS
     );
   }
 
   /** Sender: stream the file in chunks, pausing while the channel's buffer is full. */
   private pump(s: Session, dc: RTCDataChannel) {
-    dc.bufferedAmountLowThreshold = HIGH_WATER / 4;
+    s.dc = dc;
+    dc.bufferedAmountLowThreshold = LOW_WATER;
+    const drained = () =>
+      new Promise<void>((resolve) => {
+        dc.addEventListener("bufferedamountlow", () => resolve(), { once: true });
+        dc.addEventListener("close", () => resolve(), { once: true });
+      });
+    // The receiver confirms once it has every byte (and saved it), so we don't close too early
+    dc.onmessage = (m) => {
+      if (m.data !== "got" || s.done) return;
+      this.cb.onSent(s.id);
+      this.cleanup(s);
+    };
     dc.onopen = async () => {
       clearTimeout(s.timer);
+      this.cb.onOpen(s.id);
+      const file = s.file!;
+      const chunk = Math.min(MAX_CHUNK, s.pc?.sctp?.maxMessageSize || 64 * 1024);
       try {
-        for (let offset = 0; offset < s.size; offset += CHUNK) {
-          if (s.done) return;
-          if (dc.bufferedAmount > HIGH_WATER) {
-            await new Promise<void>((resolve) => dc.addEventListener("bufferedamountlow", () => resolve(), { once: true }));
+        let next = file.slice(0, BLOCK).arrayBuffer();
+        for (let offset = 0; offset < s.size; offset += BLOCK) {
+          const block = await next;
+          if (offset + BLOCK < s.size) next = file.slice(offset + BLOCK, offset + 2 * BLOCK).arrayBuffer();
+          for (let i = 0; i < block.byteLength; i += chunk) {
+            if (s.done) return;
+            if (dc.bufferedAmount > HIGH_WATER) await drained();
+            if (dc.readyState !== "open") throw new Error("closed");
+            dc.send(new Uint8Array(block, i, Math.min(chunk, block.byteLength - i)));
+            this.cb.onProgress(s.id, Math.min(s.size, Math.max(0, offset + i + chunk - dc.bufferedAmount)));
           }
-          dc.send(await s.file!.slice(offset, offset + CHUNK).arrayBuffer());
-          this.cb.onProgress(s.id, Math.min(1, (offset + CHUNK) / s.size));
         }
         dc.send("done");
-        // Let the buffer drain before closing
-        while (dc.bufferedAmount > 0 && dc.readyState === "open") await new Promise((r) => setTimeout(r, 100));
-        this.cb.onSent(s.id);
-        this.cleanup(s);
+        s.timer = setTimeout(() => this.fail(s, "They didn't confirm they got the whole file"), CONFIRM_TIMEOUT_MS);
       } catch {
         this.fail(s, "The transfer was interrupted");
       }
     };
   }
 
-  private finishReceive(s: Session) {
+  private async finishReceive(s: Session) {
     if (s.done) return;
     if (s.bytes !== s.size) return this.fail(s, "The file arrived incomplete");
-    const file = new File(s.received, s.name);
-    s.received = [];
+    let file: File | null = null;
+    try {
+      if (s.sink) {
+        await s.writes;
+        await s.sink.close();
+        s.sink = undefined;
+      } else {
+        file = new File(s.received, s.name);
+        s.received = [];
+      }
+    } catch {
+      return this.fail(s, "Couldn't write the file to disk");
+    }
+    if (s.done) return;
+    if (s.dc?.readyState === "open") s.dc.send("got");
     this.cb.onReceived(s.id, file);
-    this.cleanup(s);
+    // Give "got" a moment to reach the sender before the connection closes
+    this.cleanup(s, 1000);
   }
 
-  private fail(s: Session, reason: string) {
+  /** tell: let the other device know why (skip when they told us) */
+  private fail(s: Session, reason: string, tell = true) {
     if (s.done) return;
+    if (tell) this.send(s.peer, { t: "cancel", id: s.id, why: reason });
     if (s.pc) console.warn("[direct-send] failed", { reason, ice: s.pc.iceConnectionState, gathering: s.pc.iceGatheringState });
     this.cb.onFail(s.id, reason);
     this.cleanup(s);
   }
 
-  private cleanup(s: Session) {
+  private cleanup(s: Session, closeAfterMs = 0) {
     s.done = true;
     clearTimeout(s.timer);
-    s.pc?.close();
+    s.sink?.abort().catch(() => {});
+    s.received = [];
+    const pc = s.pc;
+    if (closeAfterMs) setTimeout(() => pc?.close(), closeAfterMs);
+    else pc?.close();
     this.sessions.delete(s.id);
   }
 

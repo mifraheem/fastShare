@@ -52,7 +52,8 @@ import { copyText, shareOrCopy } from "@/lib/clipboard";
 import { summarizeRoom, postSeen, joinErrorKind, type RoomDetailMember } from "@/api/rooms.api";
 import { fetchDecryptedFile } from "@/api/files.api";
 import { keyFromLink, saveRoomKey, roomKeyText, e2eeSupported, E2EE_OVERHEAD, roomKey, encryptText, decryptText } from "@/lib/e2ee";
-import { DirectSend, directSendSupported } from "@/lib/directSend";
+import { DirectSend, directSendSupported, type Sink } from "@/lib/directSend";
+import { DirectTransferDialog, type Transfer } from "@/components/DirectTransferDialog";
 import { formatBytes } from "@/lib/format";
 import { htmlToPlainText, isHtml } from "@/lib/sanitize";
 import { FileItem } from "@/api/files.api";
@@ -73,6 +74,11 @@ const namePasted = (f: File) =>
     : f;
 
 const MAX_UPLOAD = 50 * 1024 * 1024;
+/** Direct sends above this stream to disk when the browser has a save picker */
+const STREAM_TO_DISK_OVER = 256 * 1024 * 1024;
+type SavePicker = (o: { suggestedName: string }) => Promise<{ createWritable(): Promise<Sink> }>;
+const savePicker: SavePicker | undefined =
+  typeof window !== "undefined" ? (window as unknown as { showSaveFilePicker?: SavePicker }).showSaveFilePicker?.bind(window) : undefined;
 
 /**
  * Inline image in the chat: only small images (a thumbnail costs the full file, so keep slow
@@ -453,7 +459,16 @@ export default function RoomView() {
   const enqueueRef = useRef<(files: File[], once: boolean) => void>(() => {});
   const nameRef = useRef(displayName);
   const sentFilesRef = useRef(new Map<string, File>());
-  const pctRef = useRef(new Map<string, number>());
+  const [transfers, setTransfers] = useState<Transfer[]>([]);
+  /** Progress arrives per chunk; the dialog re-renders at most ~4x a second */
+  const liveRef = useRef(new Map<string, { at: number; bytes: number }>());
+
+  const patchTransfer = useCallback((id: string, p: Partial<Transfer>) => setTransfers((ts) => ts.map((t) => (t.id === id ? { ...t, ...p } : t))), []);
+  const dropTransfer = useCallback((id: string) => {
+    sentFilesRef.current.delete(id);
+    liveRef.current.delete(id);
+    setTransfers((ts) => ts.filter((t) => t.id !== id));
+  }, []);
 
   // One DirectSend per room page; its callbacks reach the latest render through refs
   useEffect(() => {
@@ -462,37 +477,34 @@ export default function RoomView() {
       () => nameRef.current,
       {
         onIncoming: (o) =>
-          toast(`${o.fromName} wants to send you a file`, {
-            id: o.id,
-            description: `${o.name} (${formatBytes(o.size)}), straight from their device`,
-            duration: 60_000,
-            action: { label: "Accept", onClick: () => d.accept(o.id) },
-            cancel: { label: "Decline", onClick: () => d.decline(o.id) },
-          }),
-        onProgress: (id, f) => {
-          const pct = Math.floor(f * 100);
-          if (pctRef.current.get(id) === pct) return;
-          pctRef.current.set(id, pct);
-          toast.loading(`Direct transfer ${pct}%`, { id });
+          setTransfers((ts) => [...ts, { id: o.id, dir: "in", peerName: o.fromName, name: o.name, size: o.size, status: "incoming", bytes: 0, speed: 0 }]),
+        onOpen: (id) => {
+          liveRef.current.set(id, { at: performance.now(), bytes: 0 });
+          patchTransfer(id, { status: "moving" });
+        },
+        onProgress: (id, bytes) => {
+          const live = liveRef.current.get(id);
+          const now = performance.now();
+          if (!live || now - live.at < 250) return;
+          const inst = ((bytes - live.bytes) / (now - live.at)) * 1000;
+          liveRef.current.set(id, { at: now, bytes });
+          setTransfers((ts) => ts.map((t) => (t.id === id ? { ...t, bytes, speed: t.speed ? t.speed * 0.7 + inst * 0.3 : inst } : t)));
         },
         onReceived: (id, file) => {
-          const url = URL.createObjectURL(file);
-          Object.assign(document.createElement("a"), { href: url, download: file.name }).click();
-          setTimeout(() => URL.revokeObjectURL(url), 10_000);
-          toast.success(`Received ${file.name}`, { id, description: "Saved to your downloads. It never touched the server." });
+          if (file) {
+            const url = URL.createObjectURL(file);
+            Object.assign(document.createElement("a"), { href: url, download: file.name }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 10_000);
+          }
+          setTransfers((ts) => ts.map((t) => (t.id === id ? { ...t, status: "done", bytes: t.size } : t)));
         },
         onSent: (id) => {
           sentFilesRef.current.delete(id);
-          toast.success("Sent directly", { id });
+          setTransfers((ts) => ts.map((t) => (t.id === id ? { ...t, status: "done", bytes: t.size } : t)));
         },
         onFail: (id, reason) => {
           const file = sentFilesRef.current.get(id);
-          sentFilesRef.current.delete(id);
-          toast.error(reason, {
-            id,
-            duration: 15_000,
-            action: file && file.size <= MAX_UPLOAD ? { label: "Upload to room instead", onClick: () => enqueueRef.current([file], false) } : undefined,
-          });
+          patchTransfer(id, { status: "failed", reason, canUpload: !!file && file.size <= MAX_UPLOAD });
         },
       },
       async () => {
@@ -504,15 +516,30 @@ export default function RoomView() {
     return () => {
       d.destroy();
       directRef.current = null;
+      setTransfers([]);
     };
-  }, [roomCode]);
+  }, [roomCode, patchTransfer]);
 
   const handleSendDirect = (m: RoomDetailMember, file: File) => {
     const d = directRef.current;
     if (!d) return;
     const id = d.offer(m.id, file);
     sentFilesRef.current.set(id, file);
-    toast.loading(`Waiting for ${m.name} to accept ${file.name}…`, { id });
+    setTransfers((ts) => [...ts, { id, dir: "out", peerName: m.name, name: file.name, size: file.size, status: "waiting", bytes: 0, speed: 0 }]);
+  };
+
+  /** Big files go straight to a file on disk where the browser allows it (desktop Chrome/Edge) */
+  const acceptTransfer = async (t: Transfer) => {
+    let sink: Sink | undefined;
+    if (savePicker && t.size > STREAM_TO_DISK_OVER) {
+      try {
+        sink = await (await savePicker({ suggestedName: t.name })).createWritable();
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return; // they closed the save dialog: still undecided
+      }
+    }
+    directRef.current?.accept(t.id, sink);
+    patchTransfer(t.id, { status: "connecting", toDisk: !!sink });
   };
 
   /* ---------- Actions ---------- */
@@ -1645,6 +1672,26 @@ export default function RoomView() {
           />
         </aside>
       </div>
+
+      <DirectTransferDialog
+        transfers={transfers}
+        memoryOnly={!savePicker}
+        onAccept={acceptTransfer}
+        onDecline={(t) => {
+          directRef.current?.decline(t.id);
+          dropTransfer(t.id);
+        }}
+        onCancel={(t) => {
+          directRef.current?.cancel(t.id);
+          dropTransfer(t.id);
+        }}
+        onDismiss={(t) => dropTransfer(t.id)}
+        onUpload={(t) => {
+          const file = sentFilesRef.current.get(t.id);
+          if (file) enqueueRef.current([file], false);
+          dropTransfer(t.id);
+        }}
+      />
 
       <QrInviteDialog
         open={qrOpen}
