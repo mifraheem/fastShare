@@ -3,6 +3,7 @@
 import { ArrowDownToLine, ArrowUpFromLine, Check, Wifi, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { FileName } from "@/components/FilesPanel";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { formatBytes } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -81,7 +82,8 @@ export function DirectTransferDialog({ transfers, memoryOnly, onAccept, onDeclin
           <DialogTitle>Direct transfer</DialogTitle>
           <DialogDescription>Files sent device to device over your network</DialogDescription>
         </DialogHeader>
-        <div className="space-y-5">
+        {/* min-w-0: grid items grow to fit long file names otherwise */}
+        <div className="min-w-0 space-y-5">
           {transfers.map((t) => {
             const pct = t.size ? Math.min(100, (t.bytes / t.size) * 100) : 0;
             const Icon = t.status === "done" ? Check : t.dir === "out" ? ArrowUpFromLine : ArrowDownToLine;
@@ -98,8 +100,9 @@ export function DirectTransferDialog({ transfers, memoryOnly, onAccept, onDeclin
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="font-medium leading-snug">{title(t)}</p>
-                    <p className="truncate text-sm text-muted-foreground" title={t.name}>
-                      {t.name} · {formatBytes(t.size)}
+                    <p className="flex min-w-0 gap-1 text-sm text-muted-foreground">
+                      <FileName name={t.name} />
+                      <span className="shrink-0">· {formatBytes(t.size)}</span>
                     </p>
                   </div>
                 </div>
