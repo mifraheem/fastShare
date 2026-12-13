@@ -3,8 +3,10 @@
  * never touching the server or storage, so there's no 50 MB cap and nothing is kept.
  *
  * Signalling (offer/accept/SDP/ICE) rides the room's private realtime channel, addressed to one member.
- * No STUN/TURN servers: only local-network candidates, so it works when both devices are on the
- * same network and fails fast otherwise (the UI then offers a normal upload).
+ * STUN only (no TURN): browsers hide local IPs behind mDNS ".local" names that many phones/routers
+ * can't resolve, so with no STUN a same-Wi-Fi pair often had zero usable candidates. STUN just tells
+ * each browser its address; the bytes still go device to device. Without TURN there's no relay, so
+ * when no direct path exists it fails fast (the UI then offers a normal upload).
  *
  * ponytail: the receiver holds the whole file in memory before saving; fine up to ~1-2 GB,
  * stream to disk (File System Access API) if people start sending bigger files.
@@ -33,6 +35,7 @@ const CHUNK = 64 * 1024;
 const HIGH_WATER = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 15_000;
 const ACCEPT_TIMEOUT_MS = 60_000;
+const STUN = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
 
 interface Session {
   id: string;
@@ -157,7 +160,7 @@ export class DirectSend {
   }
 
   private makePeer(s: Session) {
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection({ iceServers: STUN });
     s.pc = pc;
     pc.onicecandidate = (e) => e.candidate && this.send(s.peer, { t: "ice", id: s.id, c: e.candidate.toJSON() });
     pc.onconnectionstatechange = () => {
@@ -223,6 +226,7 @@ export class DirectSend {
 
   private fail(s: Session, reason: string) {
     if (s.done) return;
+    if (s.pc) console.warn("[direct-send] failed", { reason, ice: s.pc.iceConnectionState, gathering: s.pc.iceGatheringState });
     this.cb.onFail(s.id, reason);
     this.cleanup(s);
   }
