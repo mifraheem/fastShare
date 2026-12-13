@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Check, Copy, MessageSquare, QrCode, Share2, X } from "lucide-react";
 import { toast } from "sonner";
@@ -10,14 +10,46 @@ import { useCreateRoom } from "@/hooks/useRooms";
 import { uploadFile } from "@/api/files.api";
 import { getRoomDetail } from "@/api/rooms.api";
 import { Avatar } from "@/components/Avatar";
-import { formatBytes, roomPath } from "@/lib/format";
+import { formatBytes, roomPath, splitFilename } from "@/lib/format";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
 const MAX_UPLOAD = 50 * 1024 * 1024; // matches the server's MAX_FILE_SIZE
 
 type Phase = "idle" | "sending" | "done";
-interface Room { code: string; name: string }
+interface Room { code: string; name: string; expires_at?: number }
+interface Sent { name: string; size: number }
+interface QS { phase: Phase; room: Room | null; files: Sent[]; current: number; failed: string[]; progress: number }
+
+// The share card lives outside React: browsing to a guide and back (client navigation) keeps
+// the upload running and the code on screen. A finished card is also kept in sessionStorage so
+// a refresh doesn't lose it. A half-done upload can't survive a refresh: beforeunload warns.
+const IDLE: QS = { phase: "idle", room: null, files: [], current: 0, failed: [], progress: 0 };
+const KEY = "quicksend";
+let qs: QS | null = null; // null until first read on the client
+const subs = new Set<() => void>();
+function read(): QS {
+  if (qs) return qs;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(KEY) || "null") as QS | null;
+    const open = saved?.room?.expires_at ? saved.room.expires_at > Date.now() / 1000 : false;
+    qs = saved?.phase === "done" && open ? saved : IDLE;
+  } catch {
+    qs = IDLE;
+  }
+  return qs;
+}
+function setQs(patch: Partial<QS>) {
+  qs = { ...read(), ...patch };
+  try {
+    if (qs.phase === "done") sessionStorage.setItem(KEY, JSON.stringify(qs));
+    else sessionStorage.removeItem(KEY);
+  } catch {
+    // private mode / storage full: the card just won't survive a refresh
+  }
+  subs.forEach((f) => f());
+}
+const subscribe = (f: () => void) => (subs.add(f), () => void subs.delete(f));
 
 /**
  * Drop a file, get a code. The room is created first (one quick request), so the code is on
@@ -31,13 +63,8 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
   const createRoom = useCreateRoom();
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const [phase, setPhase] = useState<Phase>("idle");
+  const { phase, room, files, current, failed, progress } = useSyncExternalStore(subscribe, read, () => IDLE); // progress: 0..1 over all bytes
   const [dragging, setDragging] = useState(false);
-  const [room, setRoom] = useState<Room | null>(null);
-  const [files, setFiles] = useState<File[]>([]);
-  const [current, setCurrent] = useState(0);
-  const [failed, setFailed] = useState<string[]>([]);
-  const [progress, setProgress] = useState(0); // 0..1 over all bytes
 
   const busy = phase === "sending";
   const joined = useJoined(room?.code);
@@ -58,18 +85,14 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
       if (tooBig.length) toast.error(`${tooBig.length === 1 ? tooBig[0].name : `${tooBig.length} files`} over 50 MB, skipped`);
       if (!ok.length) return;
 
-      setFiles(ok);
-      setFailed([]);
-      setProgress(0);
-      setCurrent(0);
-      setPhase("sending");
+      setQs({ ...IDLE, phase: "sending", files: ok.map((f) => ({ name: f.name, size: f.size })) });
 
       let r: Room;
       try {
         r = await createRoom.mutateAsync(undefined);
-        setRoom(r);
+        setQs({ room: { code: r.code, name: r.name, expires_at: r.expires_at } });
       } catch (err) {
-        setPhase("idle");
+        setQs(IDLE);
         return void toast.error((err as Error).message || "Couldn't start sharing. Try again.");
       }
 
@@ -79,14 +102,14 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
       let latest = 0;
       const bad: string[] = [];
       for (let i = 0; i < ok.length; i++) {
-        setCurrent(i);
+        setQs({ current: i });
         try {
           const res = await uploadFile(r.code, ok[i], false, (f) => {
             latest = (doneBytes + f * ok[i].size) / total;
             // XHR can fire progress hundreds of times a second: paint once per frame
             frame ||= requestAnimationFrame(() => {
               frame = 0;
-              setProgress(latest);
+              setQs({ progress: latest });
             });
           });
           if (res.ok === false) throw new Error(res.error.message);
@@ -94,11 +117,10 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
           bad.push(ok[i].name);
         }
         doneBytes += ok[i].size;
-        setProgress(doneBytes / total);
+        setQs({ progress: doneBytes / total });
       }
       cancelAnimationFrame(frame);
-      setFailed(bad);
-      setPhase("done");
+      setQs({ failed: bad, phase: "done" });
       if (bad.length === ok.length) toast.error("Upload failed. Check your connection and try again.");
     },
     [busy, createRoom]
@@ -153,11 +175,7 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
     };
   }, [phase, send]);
 
-  const reset = () => {
-    setPhase("idle");
-    setRoom(null);
-    setFiles([]);
-  };
+  const reset = () => setQs(IDLE);
 
   if (phase === "idle") {
     return (
@@ -226,15 +244,20 @@ export function QuickSend({ onStartChat, incoming }: { onStartChat: () => void; 
                   ? `${files.length - failed.length} of ${files.length} shared`
                   : "Ready to share"}
           </p>
-          <p className="truncate text-sm text-muted-foreground">
-            {phase === "sending"
-              ? room
-                ? `${files.length > 1 ? "" : `${files[0].name} · `}${formatBytes(progress * total)} of ${formatBytes(total)}`
-                : "Creating your room…"
-              : failed.length && !allFailed
-                ? `Couldn't upload ${failed.join(", ")}`
-                : `${files.length} file${files.length > 1 ? "s" : ""} · ${formatBytes(total)}`}
-          </p>
+          {phase === "sending" && !room ? (
+            <p className="text-sm text-muted-foreground">Creating your room…</p>
+          ) : failed.length && !allFailed ? (
+            <p className="truncate text-sm text-muted-foreground">Couldn&apos;t upload {failed.join(", ")}</p>
+          ) : (
+            // Which file: the one uploading now, or the first one once done (+ how many others)
+            <p className="flex min-w-0 items-baseline gap-1 whitespace-nowrap text-sm text-muted-foreground">
+              <ShortName name={files[phase === "sending" ? current : 0]?.name ?? ""} />
+              {phase !== "sending" && files.length > 1 && <span className="shrink-0">+ {files.length - 1} more</span>}
+              <span className="shrink-0">
+                · {phase === "sending" ? `${formatBytes(progress * total)} of ${formatBytes(total)}` : formatBytes(total)}
+              </span>
+            </p>
+          )}
         </div>
         {phase === "done" && (
           <button onClick={reset} className="-m-1 rounded-md p-2.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Share something else">
@@ -431,4 +454,16 @@ function useJoined(code: string | undefined) {
     };
   }, [code]);
   return state.code === code ? state.names : [];
+}
+
+// Long names cut in the middle of the name, never the extension: "holiday-vid….mp4"
+// (same idea as FilesPanel's FileName, kept here so the home page doesn't load FilesPanel)
+function ShortName({ name }: { name: string }) {
+  const { base, ext } = splitFilename(name);
+  return (
+    <span className="flex min-w-0 text-foreground/80" title={name}>
+      <span className="truncate">{base}</span>
+      <span className="shrink-0">{ext}</span>
+    </span>
+  );
 }

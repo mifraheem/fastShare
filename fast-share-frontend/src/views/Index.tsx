@@ -21,6 +21,8 @@ import { joinErrorKind, type CreateRoomOptions } from "@/api/rooms.api";
 import { newRoomKey, saveRoomKey, keyFromLink, roomKeyText } from "@/lib/e2ee";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import Link from "next/link";
+import { guides } from "@/content/guides";
 
 /** Turn API error messages into something a person can act on. */
 function joinErrorMessage(err: unknown): string {
@@ -90,6 +92,13 @@ export default function Index() {
       await caches.delete("share-target");
       if (files.length) setIncoming(files);
     })().catch(() => toast.error("Couldn't open the shared files. Try choosing them here instead."));
+  }, []);
+
+  // Guide pages send "Start a chat room" here
+  useEffect(() => {
+    if (!new URLSearchParams(location.search).has("chat")) return;
+    history.replaceState(null, "", "/");
+    setIsCreateOpen(true); // eslint-disable-line react-hooks/set-state-in-effect -- one-shot read of the URL on load
   }, []);
 
   // Safety net: a dialog closed by navigating away can leave <body> unclickable
@@ -333,6 +342,13 @@ export default function Index() {
       </main>
 
       <footer className="mx-auto max-w-5xl px-4 pb-10 text-xs text-muted-foreground sm:px-6">
+        <nav aria-label="Guides" className="mb-4 flex flex-wrap gap-x-5 gap-y-2">
+          {guides.map((g) => (
+            <Link key={g.slug} href={`/${g.slug}`} className="hover:text-foreground hover:underline">
+              {g.h1}
+            </Link>
+          ))}
+        </nav>
         No accounts, no tracking. When a room closes, its messages and files are deleted from our servers.
       </footer>
 

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Schibsted_Grotesk, IBM_Plex_Mono } from "next/font/google";
 import { Providers } from "./providers";
+import { SITE_URL } from "@/content/guides";
 import "../index.css";
 
 const sans = Schibsted_Grotesk({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
@@ -12,12 +13,14 @@ const mono = IBM_Plex_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "FastShare — Private rooms that close themselves",
-  description: "Chat and share files with anyone who has the code. Rooms close after 50 minutes.",
+  metadataBase: new URL(SITE_URL),
+  title: "FastShare: Share Files and Chat with a Code, No Sign-Up",
+  description:
+    "Drop a file, share a six-character code, and open it on any device. No app, no account. Rooms delete themselves after 50 minutes.",
   icons: { icon: "/logo.png", apple: "/logo.png" },
   openGraph: {
     title: "FastShare",
-    description: "Private rooms that close themselves.",
+    description: "Drop a file, share the code. No sign-up, deletes itself.",
     type: "website",
   },
   twitter: { card: "summary_large_image" },
